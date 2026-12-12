@@ -20,9 +20,9 @@ import urllib.error
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sync  # noqa: E402
 
-UUID1 = "5c0b21ef-178a-4b3e-b0f3-4a813e7073ee"
-UUID2 = "6d1c32f0-289b-5c4f-c1g4-5b924f8184ff".replace("g", "0")
-UUID3 = "7e2d43a1-390b-6d5e-d2e5-6c035f9296ff"
+UUID1 = "00000000-0000-4000-8000-000000000001"
+UUID2 = "00000000-0000-4000-8000-000000000002"
+UUID3 = "00000000-0000-4000-8000-000000000003"
 
 
 def make_env(tmp):
@@ -35,7 +35,7 @@ def make_env(tmp):
     con.execute("CREATE TABLE clients "
                 "(name TEXT, enable INTEGER, config TEXT, volume INTEGER,"
                 " expiry INTEGER, up INTEGER, down INTEGER)")
-    for name, uuid in (("davang", UUID1), ("friend", UUID2)):
+    for name, uuid in (("client-one", UUID1), ("client-two", UUID2)):
         con.execute("INSERT INTO clients VALUES (?,?,?,?,?,?,?)",
                     (name, 1, json.dumps({"vless": {"uuid": uuid}}),
                      0, 0, 0, 0))
@@ -44,12 +44,12 @@ def make_env(tmp):
     con.close()
     with open(os.path.join(tmp, "tunnel.log"), "w") as f:
         f.write("Requesting new quick Tunnel\n"
-                "https://abc-try-123.trycloudflare.com\n")
+                "https://vpn-example.trycloudflare.com\n")
     with open(os.path.join(tmp, "panel-tunnel.log"), "w") as f:
         f.write("Requesting new quick Tunnel\n"
-                "https://panel-try-456.trycloudflare.com\n")
+                "https://panel-example.trycloudflare.com\n")
     with open(os.path.join(tmp, "state.env"), "w") as f:
-        f.write("CF_API_TOKEN=fake-token\n"
+        f.write("CF_API_TOKEN=example-credential-2\n"
                 "CF_ACCOUNT_ID=acct1\n"
                 "KV_NAMESPACE_ID=ns1\n"
                 "CLIENT_UUID=%s\n" % UUID1)
@@ -59,6 +59,7 @@ def make_env(tmp):
     sync.TLOG = os.path.join(tmp, "tunnel.log")
     sync.PTLOG = os.path.join(tmp, "panel-tunnel.log")
     sync.HASHFILE = os.path.join(tmp, "sync-state.json")
+    sync.LOCKFILE = os.path.join(tmp, "sync.lock")
     return db
 
 
@@ -117,9 +118,56 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(source)
 
 
+class BlobDbTests(unittest.TestCase):
+    """Live s-ui stores JSON columns as SQLite BLOBs (bytes), not TEXT:
+    a str-only reader published zero subscriptions and /sub 404'd."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = make_env(self.tmp)
+
+    def test_blob_client_config_and_settings(self):
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE clients SET config=? WHERE name='client-one'",
+                    (sqlite3.Binary(json.dumps(
+                        {"vless": {"uuid": UUID1}}).encode()),))
+        # Invalid UTF-8 stays invalid: skipped, never fatal to the rest.
+        con.execute("UPDATE clients SET config=? WHERE name='client-two'",
+                    (sqlite3.Binary(b"\xff\xfe{}"),))
+        self.assertEqual(
+            con.execute("SELECT typeof(config) FROM clients "
+                        "WHERE name='client-one'").fetchone()[0], "blob")
+        con.executemany(
+            "INSERT INTO settings VALUES (?, ?)",
+            [(k, sqlite3.Binary(json.dumps(v).encode())) for k, v in (
+                ("subJsonExt", {"final": "proxy"}),
+                ("subJson", {"rules": [{"domain_suffix": ["tpl.example"],
+                                        "outbound": "direct"}]}),
+                ("config", {"route": {"rules": [
+                    {"domain_suffix": ["core.example"],
+                     "outbound": "direct"}]}}))])
+        con.commit()
+        con.close()
+        self.assertEqual(sync.read_clients(),
+                         [{"name": "client-one", "uuid": UUID1}])
+        routes, source = sync.read_panel_routes()
+        self.assertEqual(source, "subJsonExt+subJson+config")
+        self.assertEqual(routes["final"], "proxy")
+        self.assertEqual([r["domain_suffix"][0] for r in routes["rules"]],
+                         ["tpl.example", "core.example"])
+
+    def test_db_json_rejects_invalid(self):
+        self.assertIsNone(sync._db_json(b"\xff"))
+        self.assertIsNone(sync._db_json(b"not json"))
+        self.assertIsNone(sync._db_json(123))
+        self.assertIsNone(sync._db_json(None))
+        self.assertEqual(sync._db_json(b'{"a": 1}'), {"a": 1})
+        self.assertEqual(sync._db_json('{"a": 1}'), {"a": 1})
+
+
 class MaskingTests(unittest.TestCase):
     def test_mask(self):
-        self.assertEqual(sync._mask(UUID1), "5c0b21ef…")
+        self.assertEqual(sync._mask(UUID1), "00000000…")
         self.assertEqual(sync._mask("short"), "short")
 
 
@@ -175,27 +223,102 @@ class RetryTests(unittest.TestCase):
         self.assertFalse(r["success"])
         self.assertEqual(calls["n"], 1)
 
+    def test_client_errors_not_retried_and_retry_after_capped(self):
+        real, real_sleep = urllib.request.urlopen, time.sleep
+        sleeps = []
+        time.sleep = sleeps.append
+        try:
+            for status in (400, 401, 403, 404):
+                calls = {"n": 0}
+                def fake(req, timeout=None, status=status):
+                    calls["n"] += 1
+                    self.assertEqual(timeout, 15)
+                    raise urllib.error.HTTPError(
+                        req.full_url, status, "no", {},
+                        io.BytesIO(b'{"success": false, "errors": []}'))
+                urllib.request.urlopen = fake
+                r = sync.cf_request({"CF_API_TOKEN": "x"}, "GET", "/ping")
+                self.assertEqual((calls["n"], r["http_status"]), (1, status))
+            calls = {"n": 0}
+            class Resp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self): return b'{"success": true}'
+            def flaky(req, timeout=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 429, "slow", {"Retry-After": "3600"},
+                        io.BytesIO(b'{"success": false, "errors": []}'))
+                return Resp()
+            urllib.request.urlopen = flaky
+            self.assertTrue(sync.cf_request(
+                {"CF_API_TOKEN": "x"}, "GET", "/ping")["success"])
+            self.assertEqual(sleeps, [sync.RETRY_AFTER_CAP_SECONDS])
+        finally:
+            urllib.request.urlopen, time.sleep = real, real_sleep
+
+
+class TunnelLogTests(unittest.TestCase):
+    def test_bounded_tail_is_marker_aware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tunnel.log")
+            with open(path, "w") as f:
+                f.write("https://old-example.trycloudflare.com\n")
+                f.write("x" * 4096 + "\n")
+            self.assertEqual(sync.tunnel_hostname_state(path, tail_bytes=1024),
+                             (None, False), "spam alone is no evidence")
+            with open(path, "a") as f:
+                f.write("Requesting new quick Tunnel\n")
+            self.assertEqual(sync.tunnel_hostname_state(path, tail_bytes=1024),
+                             (None, True), "new request, no hostname yet")
+            with open(path, "a") as f:
+                f.write("https://new-example.trycloudflare.com\n")
+            self.assertEqual(
+                sync.tunnel_hostname_state(path, tail_bytes=1024),
+                ("new-example.trycloudflare.com", False))
+
 
 class RunStateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.db = make_env(self.tmp)
         self.calls = []
+        self.requests = []
         self.fail_key = None
+        self.fail_method = None
+        self.not_found_key = None
+        self.panel_enabled = True
         real_cf = sync.cf_request
 
         def fake_cf(env, method, path, body=None, attempts=3):
             self.calls.append((path, body))
-            if self.fail_key and self.fail_key in path:
+            self.requests.append((method, path, body))
+            if self.not_found_key and self.not_found_key in path:
+                return {"success": False, "http_status": 404,
+                        "errors": [{"code": 1009, "message": "not found"}]}
+            if (self.fail_key and self.fail_key in path
+                    and self.fail_method in (None, method)):
                 return {"success": False,
                         "errors": [{"code": 1000, "message": "kv down"}]}
             return {"success": True}
 
         self._real_cf = real_cf
         sync.cf_request = fake_cf
+        self._real_panel_enabled = sync.panel_tunnel_enabled
+        sync.panel_tunnel_enabled = lambda: self.panel_enabled
 
     def tearDown(self):
         sync.cf_request = self._real_cf
+        sync.panel_tunnel_enabled = self._real_panel_enabled
+
+    def state(self):
+        with open(sync.HASHFILE) as handle:
+            return json.load(handle)
+
+    def paths(self, method=None):
+        return [p for m, p, _ in self.requests if method in (None, m)]
 
     def run_main(self, args):
         old_argv, old_out = sys.argv, sys.stdout
@@ -214,7 +337,7 @@ class RunStateTests(unittest.TestCase):
         self.assertNotIn(UUID1, out)
         self.assertNotIn("abc-try-123", out)
         self.assertNotIn("panel-try-456", out)
-        state = json.load(open(sync.HASHFILE))
+        state = self.state()
         self.assertIsNone(state["last_error"])
         self.assertLess(abs(state["last_run"] - int(time.time())), 60)
 
@@ -230,38 +353,38 @@ class RunStateTests(unittest.TestCase):
                      if p.endswith("values/server:code")]
         self.assertEqual(len(code_puts), 1)
         self.assertEqual(code_puts[0][1], UUID1[:8])
-        state = json.load(open(sync.HASHFILE))
+        state = self.state()
         self.assertEqual(state["server_code"], UUID1[:8])
 
     def test_kv_failure_names_client_not_uuid(self):
         self.fail_key = "values/sub:" + UUID1
         code, out = self.run_main([])
         self.assertEqual(code, 1)
-        self.assertIn("davang", out)
+        self.assertIn("client-one", out)
         self.assertNotIn(UUID1, out)
-        state = json.load(open(sync.HASHFILE))
-        self.assertIn("davang", state["last_error"])
+        state = self.state()
+        self.assertIn("client-one", state["last_error"])
         self.assertNotIn(UUID1, state["last_error"])
 
     def test_name_with_space_is_url_encoded(self):
-        # A client name with a space ("Heydari colocrossing") used to
+        # A client name with a space ("Example Client") used to
         # make the request itself invalid — "URL can't contain control
         # characters" — and abort the whole sync, so the new client
         # never reached KV. The key stored in KV keeps the space; only
         # the request URL is percent-encoded.
         con = sqlite3.connect(self.db)
         con.execute("INSERT INTO clients VALUES (?,?,?,?,?,?,?)",
-                    ("Heydari colocrossing", 1,
+                    ("Example Client", 1,
                      json.dumps({"vless": {"uuid": UUID3}}), 0, 0, 0, 0))
         con.commit()
         con.close()
         code, _ = self.run_main([])
         self.assertEqual(code, 0)
         paths = [p for p, _ in self.calls]
-        self.assertTrue(any("values/sub:Heydari%20colocrossing" in p
+        self.assertTrue(any("values/sub:Example%20Client" in p
                             for p in paths),
                         "spaced name must be percent-encoded in the PUT URL")
-        self.assertFalse(any("Heydari colocrossing" in p for p in paths),
+        self.assertFalse(any("Example Client" in p for p in paths),
                          "no raw space may reach the request URL")
 
     def test_one_failing_key_does_not_block_the_others(self):
@@ -274,12 +397,12 @@ class RunStateTests(unittest.TestCase):
         paths = [p for p, _ in self.calls]
         self.assertTrue(any(p.endswith("values/sub:" + UUID1)
                             for p in paths))
-        self.assertTrue(any(p.endswith("values/sub:davang")
+        self.assertTrue(any(p.endswith("values/sub:client-one")
                             for p in paths))
-        self.assertTrue(any(p.endswith("values/sub:friend")
+        self.assertTrue(any(p.endswith("values/sub:client-two")
                             for p in paths))
-        state = json.load(open(sync.HASHFILE))
-        self.assertIn("friend", state["last_error"])
+        state = self.state()
+        self.assertIn("client-two", state["last_error"])
         self.assertNotIn("hash", state)
 
     def test_no_hostname_records_error(self):
@@ -287,7 +410,7 @@ class RunStateTests(unittest.TestCase):
             pass
         code, out = self.run_main([])
         self.assertEqual(code, 0)
-        state = json.load(open(sync.HASHFILE))
+        state = self.state()
         self.assertEqual(state["last_error"], "no tunnel hostname yet")
 
     def test_dry_run_writes_no_state(self):
@@ -295,6 +418,162 @@ class RunStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(sync.HASHFILE))
 
+    def test_panel_change_rewrites_no_subscriptions(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        with open(sync.PTLOG, "w") as f:
+            f.write("Requesting new quick Tunnel\n"
+                    "https://panel-new-example.trycloudflare.com\n")
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(len(self.requests), 1, self.requests)
+        self.assertTrue(self.requests[0][1].endswith("values/panel:host"))
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.requests, [], "unchanged means no KV calls")
+
+    def test_failed_delete_is_retained_and_404_is_absent(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        con = sqlite3.connect(self.db)
+        con.execute("DELETE FROM clients WHERE name='client-two'")
+        con.commit(); con.close()
+        self.fail_key, self.fail_method = "values/sub:" + UUID2, "DELETE"
+        code, _ = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertIn(UUID2, self.state()["uuids"],
+                      "an unconfirmed delete stays tracked")
+        self.fail_key = None
+        self.not_found_key = "values/sub:" + UUID2
+        self.assertEqual(self.run_main([])[0], 0, "404 is already absent")
+        self.assertNotIn(UUID2, self.state()["uuids"])
+
+    def test_force_writes_all_present_and_deletes_absent(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        state = self.state(); state["uuids"].append(UUID3)
+        with open(sync.HASHFILE, "w") as f:
+            json.dump(state, f)
+        self.requests.clear()
+        self.assertEqual(self.run_main(["--force"])[0], 0)
+        puts, deletes = self.paths("PUT"), self.paths("DELETE")
+        for key in ("vpn:host", "panel:host", "health:panel_enabled",
+                    "server:id", "server:code", "sub:" + UUID1,
+                    "sub:client-one"):
+            self.assertTrue(any(p.endswith("values/" + key) for p in puts), key)
+        self.assertTrue(any(p.endswith("values/panel:subjson") for p in deletes))
+        self.assertTrue(any(p.endswith("values/sub:" + UUID3) for p in deletes))
+        # Absent identity/panel keys are deleted by a force too.
+        with open(sync.STATE) as f:
+            env = [x for x in f if not x.startswith("CLIENT_UUID=")]
+        with open(sync.STATE, "w") as f:
+            f.writelines(env)
+        self.panel_enabled = False
+        self.requests.clear()
+        self.assertEqual(self.run_main(["--force"])[0], 0)
+        deletes = self.paths("DELETE")
+        for key in ("panel:host", "server:id", "server:code"):
+            self.assertTrue(any(p.endswith("values/" + key) for p in deletes), key)
+
+    def test_panel_off_delete_recorded_only_after_confirmation(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        old_host = self.state()["panel_host"]
+        self.panel_enabled = False
+        self.fail_key, self.fail_method = "values/panel:host", "DELETE"
+        self.assertEqual(self.run_main([])[0], 1)
+        self.assertEqual(self.state()["panel_host"], old_host)
+        self.assertTrue(any(p.endswith("values/health:panel_enabled")
+                            for p in self.paths("PUT")),
+                        "health still publishes")
+        self.fail_key = None
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertTrue(any(p.endswith("values/panel:host")
+                            for p in self.paths("DELETE")))
+        self.assertIsNone(self.state()["panel_host"])
+        self.assertTrue(self.state()["panel_host_absent"])
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.requests, [])
+
+    def test_new_panel_request_without_url_clears_dead_host(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        with open(sync.PTLOG, "a") as f:
+            f.write("Requesting new quick Tunnel\n")
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertTrue(any(p.endswith("values/panel:host")
+                            for p in self.paths("DELETE")))
+        self.assertIsNone(self.state()["panel_host"])
+
+    def test_bad_client_and_unreadable_db_never_block_hosts(self):
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO clients VALUES (?,?,?,?,?,?,?)",
+                    (None, 1, json.dumps({"vless": {"uuid": 123}}),
+                     "bad", "bad", None, None))
+        con.execute("INSERT INTO clients VALUES (?,?,?,?,?,?,?)",
+                    ("broken", 1, "not json", 0, 0, 0, 0))
+        con.commit(); con.close()
+        self.fail_key = "values/sub:" + UUID1
+        self.assertEqual(self.run_main([])[0], 1)
+        for key in ("vpn:host", "panel:host", "health:panel_enabled"):
+            self.assertTrue(any(p.endswith("values/" + key)
+                                for p in self.paths("PUT")), key)
+        # An unreadable DB is "clients unknown", never "delete them all".
+        self.fail_key = None
+        self.assertEqual(self.run_main([])[0], 0)
+        sync.DB = os.path.join(self.tmp, "missing.db")
+        with open(sync.PTLOG, "w") as f:
+            f.write("Requesting new quick Tunnel\n"
+                    "https://panel-new-example.trycloudflare.com\n")
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 1)
+        self.assertTrue(any(p.endswith("values/panel:host")
+                            for p in self.paths("PUT")))
+        self.assertFalse(any("values/sub:" in p for p in self.paths("DELETE")))
+
+    def test_corrupt_typed_state_and_private_atomic_write(self):
+        with open(sync.HASHFILE, "w") as f:
+            json.dump({"hash": [], "uuids": "nope", "names": [1, None],
+                       "sub_digests": [], "panel_host": 7,
+                       "panel_enabled": "yes", "last_run": "soon",
+                       "subjson": {"x": 1}}, f)
+        tmp = f"{sync.HASHFILE}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write("stale")
+        os.chmod(tmp, 0o644)
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(oct(os.stat(sync.HASHFILE).st_mode & 0o777), "0o600")
+
+    def test_lock_waits_bounded_then_skips(self):
+        old = sync.LOCK_TIMEOUT_SECONDS
+        sync.LOCK_TIMEOUT_SECONDS = 0.05
+        try:
+            with sync._sync_lock() as acquired:
+                self.assertTrue(acquired)
+                code, out = self.run_main([])
+            self.assertEqual(code, 1)
+            self.assertIn("another sync", out)
+            self.assertEqual(self.requests, [])
+        finally:
+            sync.LOCK_TIMEOUT_SECONDS = old
+        self.assertEqual(self.run_main([])[0], 0)
+
+    def test_no_vpn_hostname_still_publishes_panel_and_health(self):
+        with open(sync.TLOG, "w"):
+            pass
+        self.assertEqual(self.run_main([])[0], 0)
+        for key in ("panel:host", "health:panel_enabled"):
+            self.assertTrue(any(p.endswith("values/" + key)
+                                for p in self.paths("PUT")), key)
+        self.assertEqual(self.state()["last_error"], "no tunnel hostname yet")
+
+    def test_pre_digest_state_is_not_rewritten_on_upgrade(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        state = self.state(); del state["sub_digests"]
+        with open(sync.HASHFILE, "w") as f:
+            json.dump(state, f)
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.requests, [])
+        self.assertTrue(self.state()["sub_digests"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

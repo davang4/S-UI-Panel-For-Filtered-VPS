@@ -14,11 +14,17 @@
 // variable is set, only /sub/<secret>/<id> works. The installer
 // generates the secret, deploys it as a worker variable, and writes it
 // into the panel's subURI, so panel links carry it automatically.
+// Existing installs without SUB_SECRET deliberately keep working rather
+// than failing closed and breaking every subscription on upgrade; that
+// leaves the guessable-name tradeoff above until they set a secret.
 // GET /health      -> plain "ok"
+// scheduled        -> optional external alert monitor (see below)
 // GET /geoip-ir.srs -> the geoip-ir rule-set, served from this worker
 //                     (fetched from GitHub once, cached on the edge —
-//                     see serveGeoipSrs). The file is public data (Iran
+//                     see serveCachedSrs). The file is public data (Iran
 //                     IP ranges), so this path needs no secret.
+// GET /geosite-ir.srs -> the known panel category-ir rule-set, likewise
+//                     cached and served by this worker.
 // Any other path   -> reverse-proxy to the s-ui panel's current quick-tunnel
 //                     hostname (KV key panel:host, written by sync.py on the VPS).
 //                     The panel itself enforces its secret webPath and returns
@@ -32,6 +38,20 @@
 // to the client's real outbound tag. Panel rules naming an outbound the
 // profile does not have are dropped, so a bad panel rule can never break
 // the profile for every client.
+function isPlainObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// KV tunnel hosts are written by sync.py, but a corrupt or tampered value
+// must never turn the panel proxy (or monitor) into a fetch to an arbitrary
+// host, port, or URL. Quick tunnels are one DNS label under this suffix.
+function normalizeTrycloudflareHost(value) {
+  if (typeof value !== "string") return null;
+  const host = value.trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/.test(host)
+    ? host : null;
+}
+
 // Panel rules use s-ui's outbound tags ("proxy" for the VPN, "direct",
 // legacy "block"/"dns"); our profile names the VPN outbound after the
 // client, so translate those tags when merging panel rules in.
@@ -65,6 +85,40 @@ function translatePanelRule(rule, name) {
   return r;
 }
 
+// One malformed panel rule-set (null, untagged, no URL, or naming an HTTP
+// client / detour this profile does not have) would make sing-box reject
+// the whole profile, so drop just that entry; rules referencing it are
+// then dropped by the defined-set check below.
+function validRuleSet(rs) {
+  if (!isPlainObject(rs) || typeof rs.tag !== "string" || !rs.tag) return false;
+  if (rs.http_client !== undefined
+      && !["proxy-http", "direct-http"].includes(rs.http_client)) return false;
+  if (rs.download_detour !== undefined
+      && !["proxy", "direct"].includes(rs.download_detour)) return false;
+  if (rs.type === "remote") return typeof rs.url === "string" && /^https?:\/\//.test(rs.url);
+  if (rs.type === "inline") {
+    return Array.isArray(rs.rules) && rs.rules.length > 0 && rs.rules.every(isPlainObject);
+  }
+  if (rs.type === "local") return typeof rs.path === "string" && !!rs.path;
+  return false;
+}
+
+// Logical rules nest sub-rules; an undefined rule-set or unknown outbound
+// anywhere in the tree breaks the profile just as a top-level one would.
+function panelRuleRefsValid(value, defined, name) {
+  if (Array.isArray(value)) return value.every((v) => panelRuleRefsValid(v, defined, name));
+  if (!isPlainObject(value)) return true;
+  for (const [k, v] of Object.entries(value)) {
+    if (k === "rule_set") {
+      const refs = Array.isArray(v) ? v : [v];
+      if (!refs.every((t) => typeof t === "string" && defined.has(t))) return false;
+    } else if (k === "outbound") {
+      if (v !== name && v !== "direct") return false;
+    } else if (!panelRuleRefsValid(v, defined, name)) return false;
+  }
+  return true;
+}
+
 // Merge the panel's routing (KV key panel:subjson, written by sync.py
 // from s-ui setting `subJsonExt`, falling back to the core `config`
 // route/dns) into the profile s-ui itself would have built. The built-in
@@ -72,7 +126,7 @@ function translatePanelRule(rule, name) {
 // the proxy (seen in practice), which would silently undo the bypass,
 // so panel rules only apply to traffic the bypass does not match. When
 // there is no panel routing, the built-in bypass is the whole story.
-function applyPanelRoutes(profile, ext, name) {
+function applyPanelRoutes(profile, ext, name, origin) {
   if (!ext || typeof ext !== "object") return;
   if (ext.dns && typeof ext.dns === "object" && Array.isArray(ext.dns.servers)
       && ext.dns.servers.length
@@ -93,11 +147,25 @@ function applyPanelRoutes(profile, ext, name) {
   if (Array.isArray(ext.rule_set) && ext.rule_set.length) {
     const seen = new Set();
     const merged = [];
-    for (const rs of [...ext.rule_set, ...profile.route.rule_set]) {
-      const tag = rs && rs.tag;
-      if (tag && seen.has(tag)) continue;
-      if (tag) seen.add(tag);
+    // Built-ins first: a panel template commonly carries its own
+    // geoip-ir/site-ir definitions (often on a third-party CDN). Those
+    // duplicates must never replace the worker-served/inline sets that
+    // make startup independent of that CDN and of the VPN tunnel.
+    for (const rs of [...profile.route.rule_set, ...ext.rule_set]) {
+      if (!validRuleSet(rs) || seen.has(rs.tag)) continue;
+      seen.add(rs.tag);
       const t = translatePanelTags(rs, name);
+      // Preserve the panel's known Iran geosite list, but serve a cached
+      // copy from this worker instead of depending on the panel template's
+      // CDN at every sing-box startup. Only the exact known public file is
+      // rewritten; custom rule-sets keep their own URLs.
+      if (t && t.tag === "geosite-ir" && t.type === "remote"
+          && typeof t.url === "string"
+          && t.url.includes("MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ir.srs")) {
+        t.url = origin + GEOSITE_SRS_PATH;
+        t.http_client = "direct-http";
+        delete t.download_detour;
+      }
       // A remote rule-set without an explicit HTTP client falls back to
       // the route's default_http_client (implicit since sing-box 1.14
       // removed download_detour). Make it explicit so a missing default
@@ -118,11 +186,7 @@ function applyPanelRoutes(profile, ext, name) {
     const panelRules = ext.rules
       .map((r) => translatePanelRule(r, name))
       .filter(Boolean)
-      .filter((r) => {
-        if (r.rule_set === undefined) return true;
-        const refs = Array.isArray(r.rule_set) ? r.rule_set : [r.rule_set];
-        return refs.every((t) => typeof t === "string" && defined.has(t));
-      });
+      .filter((r) => panelRuleRefsValid(r, defined, name));
     if (panelRules.length) {
       profile.route.rules = [
         { protocol: "dns", action: "hijack-dns" },
@@ -153,29 +217,66 @@ function applyPanelRoutes(profile, ext, name) {
 // single good download the phone keeps its own cached copy too).
 const GEOIP_SRS_URL = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs";
 const GEOIP_SRS_PATH = "/geoip-ir.srs";
-const GEOIP_CACHE_TTL = 86400;       // 24 h: the fresh copy
-const GEOIP_STALE_TTL = 30 * 86400;  // 30 d: the stale fallback copy
+const GEOSITE_SRS_URL = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs";
+const GEOSITE_SRS_PATH = "/geosite-ir.srs";
+const SRS_CACHE_TTL = 86400;       // 24 h: the fresh copy
+const SRS_STALE_TTL = 30 * 86400;  // 30 d: the stale fallback copy
+const SRS_MIN_BYTES = 1024;
 
-async function serveGeoipSrs(url) {
-  const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = new Request(url.origin + GEOIP_SRS_PATH);
-  const staleKey = new Request(url.origin + GEOIP_SRS_PATH + "?stale=1");
-  if (cache) {
+// A 200 is not proof of a rule-set: an error/landing page or a truncated
+// body cached for 24 h (plus 30 d stale) would break every client start.
+// The real Iran sets are well over 1 KB of binary. No SRS magic check:
+// the magic bytes are not verified anywhere in this codebase, and guessing
+// them could reject the real files — size plus not-HTML/XML is the safe cut.
+function looksLikeSrs(body, contentType) {
+  if (!body || body.byteLength <= SRS_MIN_BYTES) return false;
+  if ((contentType || "").toLowerCase().includes("text/html")) return false;
+  const head = new TextDecoder()
+    .decode(new Uint8Array(body, 0, Math.min(512, body.byteLength)))
+    .trimStart().toLowerCase();
+  return !head.startsWith("<!doctype") && !head.startsWith("<html")
+    && !head.startsWith("<?xml");
+}
+
+async function cachedSrs(cache, key) {
+  try {
     const hit = await cache.match(key);
+    if (!hit) return null;
+    // Validate copies too, so a bad body cached before this check existed
+    // is refetched instead of served until it expires.
+    const body = await hit.clone().arrayBuffer();
+    return looksLikeSrs(body, hit.headers.get("content-type")) ? hit : null;
+  } catch {
+    return null;
+  }
+}
+
+async function serveCachedSrs(url, path, upstreamUrl, label) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = new Request(url.origin + path);
+  const staleKey = new Request(url.origin + path + "?stale=1");
+  if (cache) {
+    const hit = await cachedSrs(cache, key);
     if (hit) return hit;
   }
-  let upstream = null;
+  let body = null;
   try {
-    upstream = await fetch(GEOIP_SRS_URL, { headers: { "user-agent": "filtersui-worker/1.0" } });
+    const upstream = await fetch(upstreamUrl, {
+      headers: { "user-agent": "filtersui-worker/1.0" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (upstream.status === 200) {
+      const candidate = await upstream.arrayBuffer();
+      if (looksLikeSrs(candidate, upstream.headers.get("content-type"))) body = candidate;
+    }
   } catch {
-    upstream = null;
+    body = null; // timeout, network error, or a body that died mid-read
   }
-  if (upstream && upstream.ok) {
-    const body = await upstream.arrayBuffer();
+  if (body) {
     const fresh = new Response(body, {
       headers: {
         "content-type": "application/octet-stream",
-        "cache-control": "public, max-age=" + GEOIP_CACHE_TTL,
+        "cache-control": "public, max-age=" + SRS_CACHE_TTL,
       },
     });
     if (cache) {
@@ -184,7 +285,7 @@ async function serveGeoipSrs(url) {
         await cache.put(staleKey, new Response(body, {
           headers: {
             "content-type": "application/octet-stream",
-            "cache-control": "public, max-age=" + GEOIP_STALE_TTL,
+            "cache-control": "public, max-age=" + SRS_STALE_TTL,
           },
         }));
       } catch {
@@ -194,11 +295,31 @@ async function serveGeoipSrs(url) {
     return fresh;
   }
   if (cache) {
-    const stale = await cache.match(staleKey);
-    if (stale) return stale;
+    const stale = await cachedSrs(cache, staleKey);
+    if (stale) {
+      // The stored copy carries a 30 d max-age for the edge cache; clients
+      // must not keep this fallback that long, or they would never pick up
+      // the fresh file once GitHub is back.
+      const headers = new Headers(stale.headers);
+      headers.set("cache-control", "public, max-age=300");
+      return new Response(stale.body, { status: stale.status, headers });
+    }
   }
-  return new Response("geoip-ir rule-set unavailable\n", { status: 502 });
+  return new Response(label + " rule-set unavailable\n", { status: 502 });
 }
+
+// Tags this profile (or s-ui's panel rules) already use. A client actually
+// named e.g. "direct" would otherwise collide with the direct outbound —
+// sing-box rejects duplicate tags, and panel "direct" rules would be
+// ambiguous. Only those names are suffixed, so normal clients keep their
+// display name as the outbound tag and a reserved one stays recognisable
+// ("direct-proxy"). "proxy" itself is fine: it is the VPN tag panel rules
+// already mean. No extra display-name field is added, as sing-box rejects
+// unknown profile fields.
+const RESERVED_TAGS = new Set([
+  "direct", "block", "dns", "remote", "local", "tun-in", "mixed-in",
+  "proxy-http", "direct-http", "site-ir", "geoip-ir", "geosite-ir",
+]);
 
 // Build a full sing-box client profile from one base64-encoded vless:// link.
 function singboxProfile(b64, panelExt, origin) {
@@ -210,7 +331,11 @@ function singboxProfile(b64, panelExt, origin) {
     const host = u.hostname;
     const path = u.searchParams.get("path") || "/";
     const sni = u.searchParams.get("sni") || host;
-    const name = decodeURIComponent(u.hash ? u.hash.slice(1) : "proxy");
+    const displayName = decodeURIComponent(u.hash ? u.hash.slice(1) : "proxy");
+    // Every reference below (route final, HTTP clients, DNS detour, panel
+    // translation) uses this one tag, so they can never drift apart.
+    const name = !displayName.trim() ? "proxy"
+      : RESERVED_TAGS.has(displayName) ? displayName + "-proxy" : displayName;
     const profile = {
       log: { level: "info" },
       // sing-box 1.14: rule-set downloads go through a named HTTP client,
@@ -267,7 +392,7 @@ function singboxProfile(b64, panelExt, origin) {
         // does exist). Iranian traffic goes direct, never via the VPN.
         rule_set: [
           { tag: "site-ir", type: "inline", rules: [{ domain_suffix: [".ir", "digikala.com", "aparat.com", "filimo.com", "torob.com", "sheypoor.com", "varzesh3.com", "tgju.org", "snapptrip.com", "flightio.com", "zarinpal.com", "tamasha.com", "telewebion.com", "bale.ai", "gap.im", "igap.net", "eitaa.com"] }] },
-          // Served by this worker itself (serveGeoipSrs), downloaded
+          // Served by this worker itself (serveCachedSrs), downloaded
           // directly — the phone already reaches this workers.dev host
           // without the VPN (it fetches the subscription here), so the
           // rule-set download works even while the server is rebooting
@@ -290,38 +415,286 @@ function singboxProfile(b64, panelExt, origin) {
         auto_detect_interface: true,
       },
     };
-    applyPanelRoutes(profile, panelExt, name);
+    applyPanelRoutes(profile, panelExt, name, origin);
     return profile;
   } catch {
     return null;
   }
 }
 
+// --- Optional external alert monitor -----------------------------------
+// A two-minute Cron Trigger is configured only when alerts are enabled.
+// It reads dedicated vpn:host/panel:host keys (never subscriptions or the
+// secret panel path), checks the light tunnel roots, and alerts after two
+// consecutive failures. KV state is written only when a counter or alert
+// state changes: a healthy run writes nothing. One down message, a
+// reminder at most every six hours, and one recovery message per incident.
+// Messages never contain a hostname, link, secret path, UUID or IP.
+const ALERT_STATE_KEY = "alert:state";
+const ALERT_THRESHOLD = 2;
+const ALERT_REMINDER_MS = 6 * 60 * 60 * 1000;
+// Telegram delivery failure: next two-minute tick, then bounded backoff. This
+// also bounds KV writes; a steady delivered incident writes nothing.
+const ALERT_RETRY_MS = [90 * 1000, 10 * 60 * 1000, 30 * 60 * 1000,
+                        60 * 60 * 1000];
+const HEALTHY_VPN_CODES = new Set([400, 404, 405]);
+
+function alertTime(now) {
+  const d = new Date(now);
+  let tehran = "";
+  try {
+    tehran = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Tehran", dateStyle: "medium", timeStyle: "medium",
+      hour12: false,
+    }).format(d);
+  } catch { /* UTC below is always present. */ }
+  return d.toISOString() + (tehran ? ` (Tehran: ${tehran})` : "");
+}
+
+async function alertFetchStatus(url) {
+  try {
+    const r = await fetch(url, {
+      redirect: "manual",
+      headers: { "user-agent": "filtersui-external-monitor/1.0" },
+      signal: AbortSignal.timeout(8000),
+      cf: { cacheTtl: 0 },
+    });
+    try { await r.body?.cancel(); } catch { /* status is enough */ }
+    return r.status;
+  } catch {
+    return 0;
+  }
+}
+
+async function sendExternalAlert(env, subject, text) {
+  const jobs = [];
+  if (env.ALERT_TELEGRAM_TOKEN && env.ALERT_TELEGRAM_CHAT_ID) {
+    jobs.push(["telegram", fetch(
+      `https://api.telegram.org/bot${env.ALERT_TELEGRAM_TOKEN}/sendMessage`,
+      { method: "POST", signal: AbortSignal.timeout(8000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: env.ALERT_TELEGRAM_CHAT_ID, text: subject + "\n" + text,
+                               disable_web_page_preview: true }) })]);
+  }
+  const settled = await Promise.allSettled(jobs.map(([, job]) => job));
+  const results = {};
+  settled.forEach((result, i) => {
+    results[jobs[i][0]] = result.status === "fulfilled" && result.value.ok;
+  });
+  return results;
+}
+
+// KV state can be corrupt, hand-edited, or from an older worker. Keep only
+// known fields with sane types/ranges, so e.g. failures:"9" or down:"yes"
+// can neither wedge the monitor nor fire a bogus alert. `alerted` records
+// that a down message was actually delivered; legacy state proves it with
+// lastAlert, which was only set on delivery.
+function sanitizeAlertItem(raw) {
+  const existed = isPlainObject(raw);
+  const r = existed ? raw : {};
+  const num = (v, max) => Number.isFinite(v)
+    ? Math.min(max, Math.max(0, Math.floor(v))) : 0;
+  const lastAlert = num(r.lastAlert, Number.MAX_SAFE_INTEGER);
+  return {
+    existed,
+    item: {
+      failures: num(r.failures, ALERT_THRESHOLD),
+      down: r.down === true,
+      lastAlert,
+      // State written before seen existed proves the host was known.
+      seen: typeof r.seen === "boolean" ? r.seen : existed,
+      pending: ["down", "still down", "recovered"].includes(r.pending) ? r.pending : "",
+      attempts: num(r.attempts, 1000),
+      nextRetry: num(r.nextRetry, Number.MAX_SAFE_INTEGER),
+      alerted: typeof r.alerted === "boolean" ? r.alerted : lastAlert > 0,
+      failedChannels: Array.isArray(r.failedChannels)
+        ? r.failedChannels.filter((c) => c === "telegram") : [],
+    },
+  };
+}
+
+async function runExternalMonitor(env, now = Date.now()) {
+  if (env.ALERTS_ENABLED !== "1") return;
+  const [vpnHost, panelHost, panelEnabled, serverCode, rawState] = await Promise.all([
+    env.SUB_KV.get("vpn:host"), env.SUB_KV.get("panel:host"),
+    env.SUB_KV.get("health:panel_enabled"),
+    env.SUB_KV.get("server:code"), env.SUB_KV.get(ALERT_STATE_KEY),
+  ]);
+  let parsed = {};
+  try { parsed = JSON.parse(rawState || "{}"); } catch { parsed = {}; }
+  if (!isPlainObject(parsed)) parsed = {};
+  const state = {};
+  // Cap and flatten the label: it lands in every Telegram message, so a
+  // huge or multi-line value must not bloat or spoof the message.
+  const label = String(env.ALERT_LABEL || serverCode || "filtersui")
+    .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 64) || "filtersui";
+  const specs = [
+    { name: "vpn", title: "VPN tunnel/configs", host: vpnHost,
+      healthy: (c) => HEALTHY_VPN_CODES.has(c),
+      meaning: "Users may be unable to connect." },
+    { name: "panel", title: "Panel tunnel", host: panelHost,
+      healthy: (c) => c === 404,
+      meaning: "The fixed panel address may be unavailable." },
+  ];
+  let changed = false;
+  for (const spec of specs) {
+    const { existed, item } = sanitizeAlertItem(parsed[spec.name]);
+    if (spec.name === "panel" && panelEnabled === "0") {
+      // Turning the panel off ends any panel incident: without this, a
+      // stale pending/down would fire a bogus alert or recovery when it
+      // is turned back on. Keep `seen` so a missing host still alerts.
+      if (existed) {
+        Object.assign(item, { failures: 0, down: false, lastAlert: 0, pending: "",
+                              attempts: 0, nextRetry: 0, alerted: false, failedChannels: [] });
+        state[spec.name] = item;
+        if (JSON.stringify(item) !== JSON.stringify(parsed[spec.name])) changed = true;
+      }
+      continue;
+    }
+    state[spec.name] = item;
+    const host = normalizeTrycloudflareHost(spec.host);
+    const validHost = !!host;
+    const present = typeof spec.host === "string" && !!spec.host.trim();
+    // Setup grace: before the first force sync writes a health host, a
+    // missing key is not an outage. Once seen, disappearance alerts. A
+    // present-but-invalid host is never grace — setup ran and wrote junk,
+    // which would otherwise stay silent forever.
+    if (!present && !item.seen) continue;
+    if (present && !item.seen) { item.seen = true; changed = true; }
+    const code = validHost ? await alertFetchStatus(`https://${host}/`) : 0;
+    const healthy = validHost && spec.healthy(code);
+    const detail = validHost ? `HTTP ${code || "000"}` : "missing/invalid KV host";
+    const message = (kind) =>
+      `filtersui ${kind}\nServer: ${label}\nSource: external monitor\n` +
+      `Component: ${spec.title}\nStatus: ${detail}\nTime: ${alertTime(now)}\n` +
+      (kind === "recovered" ? "The component answers again." : spec.meaning);
+    const queue = (kind) => {
+      if (item.pending !== kind) {
+        item.pending = kind; item.attempts = 0; item.nextRetry = 0;
+        changed = true;
+      }
+    };
+    const clearPending = () => {
+      if (item.pending || item.attempts || item.nextRetry) changed = true;
+      item.pending = ""; item.attempts = 0; item.nextRetry = 0;
+    };
+    const deliver = async () => {
+      if (!item.pending || now < item.nextRetry) return;
+      const kind = item.pending;
+      const results = await sendExternalAlert(
+        env, `[${label}] ${spec.title} ${kind}`, message(kind));
+      const names = Object.keys(results);
+      changed = true;
+      // No channels at all (alerts enabled but Telegram unconfigured) is
+      // a failed delivery, not a delivered one: keep it pending with
+      // backoff so configuring Telegram later still surfaces the outage.
+      if (!names.length) item.failedChannels = ["telegram"];
+      else item.failedChannels = names.filter((name) => !results[name]).sort();
+      if (names.some((name) => results[name])) {
+        if (kind === "down" || kind === "still down") {
+          item.lastAlert = now; item.alerted = true;
+        }
+        if (kind === "recovered") { item.alerted = false; item.lastAlert = 0; }
+        item.pending = ""; item.attempts = 0; item.nextRetry = 0;
+        return;
+      }
+      item.attempts += 1;
+      item.nextRetry = now + ALERT_RETRY_MS[
+        Math.min(item.attempts - 1, ALERT_RETRY_MS.length - 1)];
+    };
+    if (healthy) {
+      const wasDown = item.down;
+      if (item.failures || item.down) changed = true;
+      item.failures = 0; item.down = false;
+      // Only an incident whose down message was delivered gets a recovery;
+      // one still pending (Telegram down/unconfigured) is suppressed
+      // whole, not announced as "recovered" out of nowhere.
+      if ((wasDown || item.pending === "recovered") && item.alerted) queue("recovered");
+      else clearPending();
+      await deliver();
+      if (!item.pending && (item.lastAlert || item.alerted)) {
+        item.lastAlert = 0; item.alerted = false; changed = true;
+      }
+      continue;
+    }
+    const next = Math.min(ALERT_THRESHOLD, item.failures + 1);
+    if (next !== item.failures) { item.failures = next; changed = true; }
+    // Down again before a pending recovery was delivered: the incident
+    // never ended for the reader, so drop the recovery instead of sending it.
+    if (item.pending === "recovered" && item.failures >= ALERT_THRESHOLD) clearPending();
+    if (item.failures >= ALERT_THRESHOLD && !item.down) {
+      item.down = true; changed = true; queue("down");
+    } else if (item.down && !item.pending && !item.alerted) {
+      queue("down"); // pending lost/corrupt, never delivered: not "still down"
+    } else if (item.down && !item.pending &&
+               now - item.lastAlert >= ALERT_REMINDER_MS) {
+      queue("still down");
+    }
+    await deliver();
+  }
+  if (changed) await env.SUB_KV.put(ALERT_STATE_KEY, JSON.stringify(state));
+}
+
+// Isolate cache for panel:host: every panel asset/API request otherwise
+// costs a KV read. 30 s bounds how long a changed tunnel hostname can be
+// stale. Only a valid host is cached, so setup/repair is picked up at once;
+// the monitor deliberately reads KV fresh.
+let panelHostCache = { host: null, expiresAt: 0 };
+async function getPanelHost(env) {
+  if (panelHostCache.host && Date.now() < panelHostCache.expiresAt) {
+    return panelHostCache.host;
+  }
+  const host = normalizeTrycloudflareHost(await env.SUB_KV.get("panel:host"));
+  if (host) panelHostCache = { host, expiresAt: Date.now() + 30000 };
+  return host;
+}
+
+function isSameOrigin(value, url) {
+  try { return new URL(value).origin === url.origin; } catch { return false; }
+}
+
+const methodNotAllowed = () => new Response("method not allowed\n", {
+  status: 405, headers: { allow: "GET, HEAD" },
+});
+
 export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(runExternalMonitor(env, controller.scheduledTime || Date.now()));
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
       return new Response("ok\n", { headers: { "content-type": "text/plain" } });
     }
-    if (url.pathname === GEOIP_SRS_PATH) {
-      return serveGeoipSrs(url);
+    const readOnly = request.method === "GET" || request.method === "HEAD";
+    if (url.pathname === GEOIP_SRS_PATH || url.pathname === GEOSITE_SRS_PATH) {
+      if (!readOnly) return methodNotAllowed();
+      return url.pathname === GEOIP_SRS_PATH
+        ? serveCachedSrs(url, GEOIP_SRS_PATH, GEOIP_SRS_URL, "geoip-ir")
+        : serveCachedSrs(url, GEOSITE_SRS_PATH, GEOSITE_SRS_URL, "geosite-ir");
     }
     const m = url.pathname.match(/^\/sub\/([^/]+)(?:\/([^/]+))?$/);
     if (m) {
+      if (!readOnly) return methodNotAllowed();
       // UUIDs are stored lowercase; names are stored exactly as typed in
       // the panel (percent-decoded from the URL path).
-      let id;
+      let rawId;
       if (m[2] !== undefined) {
         if (!env.SUB_SECRET || m[1] !== env.SUB_SECRET) {
           return new Response("not found\n", { status: 404 });
         }
-        id = decodeURIComponent(m[2]);
+        rawId = m[2];
       } else {
         if (env.SUB_SECRET) {
           return new Response("not found\n", { status: 404 });
         }
-        id = decodeURIComponent(m[1]);
+        rawId = m[1];
       }
+      let id;
+      try { id = decodeURIComponent(rawId); } catch {
+        return new Response("not found\n", { status: 404 }); // malformed % escapes
+      }
+      if (id.length > 256) return new Response("not found\n", { status: 404 });
       const key = /^[0-9a-fA-F-]{36}$/.test(id)
         ? "sub:" + id.toLowerCase()
         : "sub:" + id;
@@ -360,19 +733,29 @@ export default {
       });
     }
     // Panel proxy: everything else goes to the panel tunnel hostname.
-    const panelHost = await env.SUB_KV.get("panel:host");
+    // Rewriting a foreign Origin to the tunnel host (as this once did for
+    // every request) would defeat s-ui's SameOrigin/CSRF guard for any
+    // site posting here with the admin's cookies. Only our own origin is
+    // rewritten; a foreign (or unparseable) Origin on a non-GET is refused.
+    const origin = request.headers.get("origin");
+    if (request.method !== "GET" && origin && !isSameOrigin(origin, url)) {
+      return new Response("forbidden\n", { status: 403 });
+    }
+    const panelHost = await getPanelHost(env);
     if (!panelHost) {
       return new Response("panel not available\n", { status: 503 });
     }
     const target = "https://" + panelHost + url.pathname + url.search;
     // s-ui's SameOrigin guard rejects POSTs whose Origin host differs from
-    // the Host header, so rewrite Origin/Referer to the panel hostname.
+    // the Host header, so rewrite our own Origin/Referer to the tunnel host.
     const headers = new Headers(request.headers);
-    if (headers.has("origin")) {
+    if (origin && isSameOrigin(origin, url)) {
       headers.set("origin", "https://" + panelHost);
     }
-    if (headers.has("referer")) {
-      headers.set("referer", headers.get("referer").replace(url.origin, "https://" + panelHost));
+    const referer = headers.get("referer");
+    if (referer && isSameOrigin(referer, url)) {
+      const ref = new URL(referer);
+      headers.set("referer", "https://" + panelHost + ref.pathname + ref.search + ref.hash);
     }
     const init = {
       method: request.method,
@@ -382,8 +765,30 @@ export default {
     if (request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;
     }
-    const resp = await fetch(target, init);
-    // WebSocket upgrade (101) and everything else pass through as-is.
+    let resp;
+    try {
+      resp = await fetch(target, init);
+    } catch {
+      return new Response("panel unavailable\n", { status: 502 });
+    }
+    if (resp.webSocket) return resp; // 101 upgrade: must pass through as-is
+    // An absolute redirect naming the tunnel host would send the browser
+    // to the raw quick-tunnel address (leaking it, and breaking when it
+    // rotates); bring it back to this worker's origin. Relative and
+    // genuinely external Locations are untouched.
+    const location = resp.headers.get("location");
+    if (location) {
+      try {
+        const loc = new URL(location);
+        if (loc.hostname.toLowerCase() === panelHost) {
+          const out = new Headers(resp.headers);
+          out.set("location", url.origin + loc.pathname + loc.search + loc.hash);
+          return new Response(
+            [204, 205, 304].includes(resp.status) ? null : resp.body,
+            { status: resp.status, statusText: resp.statusText, headers: out });
+        }
+      } catch { /* relative Location */ }
+    }
     return resp;
   },
 };

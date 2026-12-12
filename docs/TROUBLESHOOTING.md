@@ -15,6 +15,16 @@ and the last tunnel log lines.
   changes). Check `install.sh status` shows a fresh tunnel URL, then
   `install.sh sync-now`.
 
+## Tunnel hostname is dead after a provider/network outage
+
+`status` shows the public VPN or panel hop as FAIL while the local
+origin passes. The watchdog should recover it after outbound
+Cloudflare connectivity returns: three failed two-minute checks, one
+tunnel restart, then one sync. It intentionally does nothing during a
+total outage, when the local origin is down, or for a disabled/inactive
+tunnel. Check `journalctl -u sui-watchdog.service -n 20`; hostnames and
+the secret panel path are not logged there.
+
 ## sing-box (official app) rejects the remote profile
 
 The profile is JSON the Worker builds from your vless link. Errors seen
@@ -65,7 +75,7 @@ tunnels keep working. Each server needs its own Worker + KV names
 (same account and token are fine):
 
 ```bash
-WORKER_NAME=sui-sub-2 KV_TITLE=sui-sub-2 sudo -E bash install.sh install
+WORKER_NAME=example-panel-2 KV_TITLE=example-panel-2 sudo -E bash install.sh install
 ```
 
 `deploy-worker` now warns (and waits 10 s) if the namespace already
@@ -73,7 +83,7 @@ belongs to another server — check `sync.py`'s `server:id` stamp in
 the KV dashboard to confirm which server owns a namespace. See
 README: Multiple servers.
 
-## My address still contains the old subdomain (e.g. suisub)
+## My address still contains the old subdomain
 
 The fixed address is always `<worker>.<subdomain>.workers.dev` —
 the subdomain belongs to the Cloudflare **account** (every server on
@@ -83,7 +93,7 @@ Worker name does not change it. On an already-installed server, run
 on any one server:
 
 ```bash
-sudo sui-vpn change-subdomain myname42
+sudo sui-vpn change-subdomain example-name
 ```
 
 That changes the address of every worker on the account at once, so
@@ -143,10 +153,10 @@ old install's autostart — and the systemd panel can never bind it.
 `status` now names it directly:
 
 ```
-FAIL panel port 2095 held by another process: 821 (sui)
+FAIL panel port 2095 held by another process: 4242 (sui)
 ```
 
-Fix it the same way it was fixed on server 2 (2026-11-25): kill the
+Kill the
 stray process, then restart the panel — the real panel and its DB
 are untouched:
 
@@ -285,3 +295,11 @@ the panel to a name without a space and run `sync-now`.
 - **Hiddify / v2rayNG** — they receive only a base64 link, which
   carries no routing at all. No panel setting can reach them; set
   the split inside the app itself.
+
+## Alerts do not arrive
+
+Run `sudo filtersui alerts-status` and `sudo filtersui alerts-test`.
+Telegram requires the bot to be started/added to the chat. Workers
+Free allows five Cron Triggers per account; a cron-limit error during
+setup means another trigger must be removed or the account upgraded.
+External alerts need two consecutive two-minute failures by design.

@@ -8,6 +8,11 @@ stubbed):
 python3 tests/test_sync.py    # sync: routing merge, masking, retry, run state
 node tests/test_worker.mjs    # worker: panel-rule guards, profile, /health
 bash tests/test_install.sh    # installer: health check, pre-change backup, path unit
+bash tests/test_reconcile.sh  # existing DB ports, stale origin, reboot units
+bash tests/test_preserve.sh   # subscription addresses never change silently
+python3 tests/test_watchdog.py # watchdog recovery, cooldown, calm healthy run
+python3 tests/test_alerts.py
+python3 tests/test_sui_setup.py
 bash -n install.sh            # installer syntax
 ```
 
@@ -51,7 +56,7 @@ What is covered:
   shows the banner; the menu labels are in English and it runs
   `restore` with no path (restore lists backups itself) and `version`
   by number 13; the dispatch maps 13/`version` to `version`;
-  `update-sui` does nothing when s-ui is already the latest version
+  `update-sui` does no binary update when s-ui is already the latest version
   (or the same version after download), swaps in a newer version,
   and asks first on a major-version jump (aborts on N, swaps on y);
   the banner holds the funnel, the boxed name + version, and grows
@@ -62,4 +67,25 @@ What is covered:
   picked number or a given path, says so when there are none, and
   rejects an out-of-range number.
 
+- `test_reconcile.sh` — the real s-ui schema wins over wrong/missing
+  state ports, generated units equal the DB, a stale running origin is
+  restarted alone, already-latest/panel-off and restore DB pre-validation, and an unparseable inbound stops clearly.
+- `test_watchdog.py` — four requests and no gate/sync when healthy;
+  local-down and outbound-down do not churn; repeated public failure
+  restarts only the affected tunnel; cooldown, `panel-off`, bounded
+  logs/cache, explicit 400/404/405 health, invalid ports, separate
+  show/restart timeouts, and secret-free state.
+
 Add a test before changing the behaviour it covers.
+
+- `test_alerts.py` — Telegram stub, delivery failure,
+  secret-free status, Worker metadata/cron commands. Worker and watchdog
+  suites cover external thresholds/KV writes and server transitions.
+
+- `test_preserve.sh` — the real `deploy_worker` against a stubbed
+  Cloudflare: stored, alerts-on/off, no-secret, adopted and legacy
+  installs keep the same Worker, KV namespace, secret, URL and panel
+  subURI; subdomain/KV outages fail closed instead of registering or
+  duplicating; failed self-recognition persists no fallback names;
+  lost `state.env` reuses the DB identity; a DB-less backup is refused
+  over an existing panel.

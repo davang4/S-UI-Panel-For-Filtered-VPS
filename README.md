@@ -101,7 +101,7 @@ The resolved ports are saved in `~/sui-vpn/state.env`, so re-runs and
 | Installed | Untouched |
 |---|---|
 | `~/sui-vpn` (binaries, DB, state, logs) | Everything else on the server |
-| systemd units: `sui-panel`, `sui-tunnel`, `sui-panel-tunnel`, `sui-sync(.timer)` | No firewall changes, no public ports |
+| systemd units: `sui-panel`, `sui-tunnel`, `sui-panel-tunnel`, `sui-sync(.timer)`, `sui-watchdog(.timer)` | No firewall changes, no public ports |
 | Cloudflare: one Worker (`sui-sub`), one KV namespace (`sui-sub`), one API token | Your domains, DNS, existing tunnels |
 | s-ui panel on `127.0.0.1:2095`, inbound on `127.0.0.1:10087` | — |
 
@@ -121,7 +121,7 @@ type the command name — and the menu comes back after each action
 until you pick 0. A number also works as a direct argument
 (`sudo filtersui 3` runs `status`), and the direct commands work too.
 The menu is in English, and `filtersui` has its own version
-(`FILTERSUI_VERSION`, currently 1.1.0) — `sudo filtersui version`
+(`FILTERSUI_VERSION`, currently 1.3.0) — `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions:
 
 ```bash
@@ -200,9 +200,40 @@ The health check at the end of `status` is end-to-end, not just
 "is the process alive": it fetches the Worker's `/health`, fetches
 this client's own `/sub` URL from the Worker (KV + Worker + the
 client's key in one call), loads the panel login page **through its
-tunnel**, and reports the last sync run (when it ran, and its error if
-it failed). A `FAIL` line there tells you which hop is actually
-broken, instead of guessing.
+tunnel**, proves the VPN inbound through its public tunnel (404 is
+healthy; only 400/404/405 prove the origin, so every 5xx and 1016 fail), and reports the last sync run. A
+`FAIL` line there tells you which hop is actually broken.
+
+A low-priority watchdog runs every two minutes so a dead quick tunnel
+does not wait for a human. A healthy run is four bounded sequential
+GETs (the local panel check is its light root 404, not a second login)
+and no sync/KV write. The last tunnel URL is cached in mode-600 state so
+log spam alone cannot restart a healthy tunnel. Only three consecutive public failures, a
+healthy local origin, and outbound Cloudflare connectivity together
+restart the affected tunnel and sync its new hostname. The panel/core
+are never touched, and `panel-off` stays off.
+
+### Optional Telegram alerts
+
+Run `sudo filtersui alerts-setup`, then `sudo filtersui alerts-test`.
+Secrets are entered with hidden prompts on the server and stored in
+mode-600 `alerts.json`; never paste them into chat or a command line.
+You need only a Telegram bot token and chat ID. The token prompt is
+hidden; the same bot serves the external monitor and server watchdog.
+
+The external Worker cron checks the public VPN and panel tunnels every
+two minutes and alerts after two consecutive failures (about 2-4 minutes),
+even if the VPS is dead. Steady healthy runs write no KV after the hosts are first seen; missing health keys before the first sync do not false-alert. The server watchdog
+adds the local cause: panel/inbound, outbound network, stale/failed sync,
+and tunnel recovery, with no extra healthy-run requests or panel load.
+One down alert, a reminder at most every six hours, and one recovery alert
+are sent. If Telegram delivery fails, the pending message retries on the
+next check and then with bounded backoff instead of being marked delivered. Messages contain no hostname, subscription link, secret path,
+UUID or IP. Workers Free allows five Cron Triggers per account, so five
+alerting servers share that account limit. Per server the monitor is
+720 cron runs and about 3,600 small KV reads/day; KV writes happen only
+on first sight, counter/incident changes, or bounded delivery retries. `alerts-status` shows no
+secrets; `alerts-off` disables server alerts and removes the cron.
 
 ### Backup and restore
 
@@ -280,7 +311,7 @@ keeps its stored names and never re-asks.
 To choose the names yourself:
 
 ```bash
-WORKER_NAME=my-panel KV_TITLE=my-panel WORKERS_SUBDOMAIN=myname42 sudo -E bash install.sh install
+WORKER_NAME=example-panel KV_TITLE=example-panel WORKERS_SUBDOMAIN=example-name sudo -E bash install.sh install
 ```
 
 The workers.dev subdomain belongs to the Cloudflare **account**, not
@@ -292,7 +323,7 @@ keep it, or type a custom one — instead of silently keeping a name
 you never chose. On an already-installed server, change it with:
 
 ```bash
-sudo sui-vpn change-subdomain myname42
+sudo sui-vpn change-subdomain example-name
 ```
 
 That changes the address of every worker on the account at once, so
@@ -310,7 +341,7 @@ in which case it is adopted, not replaced.
 
 Every server has one short unique code: the first 8 characters of
 its identity UUID (`SERVER_CODE` in state.env, shown by `show` and in
-the SAVE block — e.g. `5c0b21ef`). The code is stamped into the KV
+the SAVE block — e.g. `11111111`). The code is stamped into the KV
 namespace as `server:code` next to `server:id`, so **everything on
 Cloudflare for that server is tied to that code** — its Worker, its
 KV namespace, its subscription links. A re-run of `install` or

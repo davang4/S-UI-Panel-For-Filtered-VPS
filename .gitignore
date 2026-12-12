@@ -7,3 +7,9 @@ db/
 __pycache__/
 *.pyc
 worker-meta.json
+alerts.json
+watchdog-state.json
+backups/
+bin/
+*.lock
+.DS_Store

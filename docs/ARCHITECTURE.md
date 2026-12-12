@@ -46,6 +46,34 @@ No account, no domain, no credentials: Cloudflare hands out a random
 **The hostnames change on every restart** — by design, everything
 downstream re-reads them.
 
+### Watchdog (`sui-watchdog.service` + timer every 2 minutes)
+`watchdog.py` is deliberately calm on a 1-vCPU VPS: `Nice=10`, low
+CPU/IO weight, sequential bounded GETs (local panel root 404, one
+public login), at most 256 KiB from each log plus a mode-600 last-URL
+cache,
+and no connectivity gate, sync, or KV write on a healthy run. Three
+consecutive public failures plus a healthy local origin and a successful
+Cloudflare trace check restart only the affected tunnel, with a
+15-minute cooldown and at most one restart per run. Disabled/inactive
+units are respected; the panel and core are never signalled.
+
+Existing DB ports are reconciled before units are generated: settings
+`webPort`/`subPort`, and the `vless-ws-tunnel` inbound's
+`options.listen_port`. State, disk units, and a proven running
+cloudflared origin must agree.
+
+### Optional alerts (external cron + server watchdog)
+
+Sync publishes dedicated `vpn:host` and `panel:host` only on change. When
+configured, the Worker Cron Trigger (`*/2 * * * *`) checks tunnel roots,
+never subscriptions or the secret path, and writes `alert:state` only on
+counter/state changes. Two failures alert; reminders are six-hourly.
+The server watchdog suppresses duplicate public-tunnel down alerts and
+reports local origins, outbound connectivity, sync state and recovery.
+Telegram is the only channel. Pending delivery retries next tick, then
+with bounded backoff; missing hosts are ignored only until first seen.
+The bot token is mode-600 locally and a `secret_text` Worker binding.
+
 ### Sync (`sui-sync.service` + `sui-sync.timer` every 60 s + `sui-sync.path`)
 `sync.py` (stdlib only) reads, read-only, from the s-ui SQLite DB:
 
@@ -121,10 +149,10 @@ first (`backup_before_change`, last 5 kept), so they are reversible.
 ### Version and banner
 
 `filtersui` has its own version: `FILTERSUI_VERSION` at the top of
-install.sh (semver, currently 1.1.0; PATCH for fixes, MINOR for new
+install.sh (semver, currently 1.3.0; PATCH for fixes, MINOR for new
 features, MAJOR for breaking changes). `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions, and the
-compact banner (`◈ filtersui v1.1.0`) is the last line of `show`,
+compact banner (`◈ filtersui v1.3.0`) is the last line of `show`,
 `status` and the SAVE block. The full banner (`print_banner`) is a
 funnel drawn with lines over a box whose width is computed from the
 version, so it stays aligned when the version grows.

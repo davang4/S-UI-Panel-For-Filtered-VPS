@@ -6,6 +6,8 @@ Reads the s-ui sqlite DB (clients table) + current quick-tunnel hostname
 non-expired client, base64-encodes it, and PUTs it to KV key sub:<uuid>
 via the Cloudflare API. Also PUTs the panel quick-tunnel hostname to KV
 key panel:host so the worker can proxy the panel at a fixed address.
+The VPN hostname is also published as dedicated vpn:host, only on change,
+so the optional external monitor never reads subscription values.
 
 Panel routing also syncs: the panel's client-side routing is read from
 the same DB — from all three places s-ui keeps it (`subJsonExt`, the
@@ -14,8 +16,11 @@ panel:subjson. The worker merges it into the sing-box profile it
 builds, so a routing change made in the panel reaches clients within
 ~60s + one subscription update, with no manual step. When no source
 holds routing, the key is deleted and the worker keeps its built-in
-Iran bypass. Writes only when a hostname, the client set, or the panel
-routing changed (KV free-tier write limits).
+Iran bypass. Each key carries its own digest/confirmed state, so only
+what changed is written (KV free-tier write limits): a panel or health
+change rewrites no subscription, a failed write or delete is retried
+next run, and --force writes every present key and deletes every
+absent one. Runs are serialised with a bounded-wait exclusive lock.
 
 A tunnel URL change triggers a sync at once (systemd path unit), and
 every run records `last_run` + `last_error` in sync-state.json for
@@ -31,11 +36,14 @@ Env (from state.env, sourced by caller or read via --state):
 """
 import argparse
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -47,7 +55,42 @@ DB = os.path.join(DIR, "db", "s-ui.db")
 TLOG = os.path.join(DIR, "tunnel.log")
 PTLOG = os.path.join(DIR, "panel-tunnel.log")
 HASHFILE = os.path.join(DIR, "sync-state.json")
+LOCKFILE = os.path.join(DIR, "sync.lock")
 CF_API = "https://api.cloudflare.com/client/v4"
+LOG_TAIL_BYTES = 256 * 1024
+LOCK_TIMEOUT_SECONDS = 30
+CF_TIMEOUT_SECONDS = 15
+# Honour a server Retry-After, but never let one KV call stall a sync
+# (and the watchdog waiting on it) for minutes.
+RETRY_AFTER_CAP_SECONDS = 15
+
+
+def _atomic_write_json(path, data):
+    """Replace `path` atomically; mode 600 from the first byte.
+
+    The temp file is created 600 and fchmod'ed before anything is
+    written, so a pre-existing loose temp file can never briefly
+    expose state that names clients and tunnel hosts.
+    """
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            fd = None
+            json.dump(data, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_state():
@@ -66,43 +109,121 @@ def load_state():
     return env
 
 
-def tunnel_hostname(logfile=None):
+def tunnel_hostname_state(logfile=None, tail_bytes=LOG_TAIL_BYTES):
+    """(hostname, awaiting_new_hostname) from a bounded log tail.
+
+    Same rules as the watchdog: at most the last 256 KiB is read, and
+    when a quick-tunnel request marker is in the tail only what follows
+    it counts, so a stale URL from a previous cloudflared run is never
+    reused. `awaiting` is True only for positive evidence that a new
+    tunnel was requested and has no hostname yet -- a missing log or
+    error spam that pushed everything out of the tail is *no evidence*,
+    which callers must not treat as "the tunnel is gone".
+    """
     logfile = logfile or TLOG
-    if not os.path.exists(logfile):
-        return None
-    with open(logfile, errors="replace") as f:
-        text = f.read()
-    # Only look after the last quick-tunnel request, so a stale URL from a
-    # previous cloudflared run is never reused.
+    try:
+        size = os.path.getsize(logfile)
+        with open(logfile, "rb") as handle:
+            handle.seek(max(0, size - tail_bytes))
+            text = handle.read(tail_bytes).decode(errors="replace")
+    except OSError:
+        return None, False
     idx = text.rfind("Requesting new quick Tunnel")
     segment = text[idx:] if idx >= 0 else text
     urls = re.findall(r"https://([a-z0-9-]+\.trycloudflare\.com)", segment)
-    return urls[-1] if urls else None
+    if urls:
+        return urls[-1], False
+    return None, idx >= 0
+
+
+def tunnel_hostname(logfile=None):
+    return tunnel_hostname_state(logfile)[0]
+
+
+def panel_tunnel_enabled():
+    """False only for a deliberately disabled/masked panel tunnel."""
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", "sui-panel-tunnel", "-p", "UnitFileState",
+             "--value"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=5, check=False).stdout.strip()
+    except Exception:
+        return True
+    return out not in ("disabled", "masked", "masked-runtime")
+
+
+def _number(value):
+    """A DB numeric field, or 0 when it is NULL/corrupt-typed."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _db_text(value):
+    """A DB text field as str, or None.
+
+    s-ui (Go/GORM) stores its JSON columns as SQLite BLOBs, so a real
+    clients.config arrives as bytes, not str; other installs carry the
+    same JSON as TEXT. Both are accepted, but bytes must be valid
+    UTF-8 -- anything else stays invalid, never guessed at.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+
+def _db_json(value):
+    """Parsed JSON from a DB TEXT/BLOB field, or None when absent,
+    not valid UTF-8, or not valid JSON."""
+    text = _db_text(value)
+    if text is None or not text.strip():
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 def read_clients():
+    """Enabled clients. A bad row is skipped, never fatal to the rest;
+    a DB that cannot be read at all raises, so the caller can publish
+    the hosts without mistaking "unknown" for "no clients" (which
+    would delete every subscription)."""
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     now = int(time.time())
     clients = []
-    for row in con.execute(
-        "SELECT name, enable, config, volume, expiry, up, down FROM clients"
-    ):
-        if not row["enable"]:
-            continue
-        if row["expiry"] and row["expiry"] > 0 and row["expiry"] <= now:
-            continue
-        if row["volume"] and row["volume"] > 0 and (row["up"] + row["down"]) >= row["volume"]:
-            continue
+    try:
+        rows = list(con.execute(
+            "SELECT name, enable, config, volume, expiry, up, down "
+            "FROM clients"))
+    finally:
+        con.close()
+    for row in rows:
         try:
-            cfg = json.loads(row["config"] or "{}")
-            uuid = (cfg.get("vless") or {}).get("uuid", "")
+            if not row["enable"]:
+                continue
+            expiry, volume = _number(row["expiry"]), _number(row["volume"])
+            if 0 < expiry <= now:
+                continue
+            if volume > 0 and (_number(row["up"]) + _number(row["down"])) >= volume:
+                continue
+            cfg = _db_json(row["config"]) or {}
+            vless = cfg.get("vless") if isinstance(cfg, dict) else None
+            uuid = vless.get("uuid") if isinstance(vless, dict) else None
+            name = _db_text(row["name"])
+            if not (isinstance(name, str) and name
+                    and isinstance(uuid, str) and uuid):
+                continue
+            clients.append({"name": name, "uuid": uuid.lower()})
         except Exception:
-            continue
-        if not uuid:
-            continue
-        clients.append({"name": row["name"], "uuid": uuid.lower()})
-    con.close()
+            continue  # one corrupt client must not block the others
     return sorted(clients, key=lambda c: c["uuid"])
 
 
@@ -111,18 +232,13 @@ def _panel_source(raw, keys):
     `keys` are the top-level sing-box keys sync understands (dns, rules,
     rule_set, default_domain_resolver, final). Never raises.
     """
-    if not (raw or "").strip():
-        return {}
-    try:
-        obj = json.loads(raw)
-    except Exception:
-        return {}
+    obj = _db_json(raw)
     if not isinstance(obj, dict):
         return {}
     return {k: obj[k] for k in keys if k in obj}
 
 
-def read_panel_routes():
+def _read_panel_routes():
     """Read the panel's client-side routing for the worker's sing-box JSON.
 
     Every routing setting made in the panel applies — from all three
@@ -140,7 +256,8 @@ def read_panel_routes():
     first regardless, so a stock template rule routing Iran to the
     proxy can never undo it. Returns (routes_dict, source) where source
     names the contributing sources (e.g. "subJsonExt+config"), or
-    (None, None). Never raises.
+    (None, None). Never raises. A third value names a DB read error,
+    so "unknown" is never mistaken for "no routing" and deleted from KV.
     """
     try:
         con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
@@ -150,18 +267,13 @@ def read_panel_routes():
         ).fetchall())
         con.close()
     except Exception as e:
-        print(f"sync: cannot read panel routing settings: {e}")
-        return None, None
+        return None, None, f"cannot read panel routing settings: {e}"
     single_keys = ("dns", "default_domain_resolver", "final")
     ext = _panel_source(rows.get("subJsonExt"), single_keys + ("rules", "rule_set"))
     tpl = _panel_source(rows.get("subJson"), single_keys + ("rules", "rule_set"))
     cfg = {}
-    cfg_raw = (rows.get("config") or "").strip()
-    if cfg_raw:
-        try:
-            cfg_obj = json.loads(cfg_raw)
-        except Exception:
-            cfg_obj = None
+    cfg_obj = _db_json(rows.get("config"))
+    if cfg_obj is not None:
         if isinstance(cfg_obj, dict):
             route = cfg_obj.get("route") or {}
             if isinstance(route, dict):
@@ -173,7 +285,7 @@ def read_panel_routes():
     sources = [name for name, src in
                (("subJsonExt", ext), ("subJson", tpl), ("config", cfg)) if src]
     if not sources:
-        return None, None
+        return None, None, None
     out = {}
     for key in single_keys:
         for src in (ext, tpl, cfg):
@@ -192,6 +304,7 @@ def read_panel_routes():
         if isinstance(src.get("rule_set"), list):
             for rs in src["rule_set"]:
                 tag = rs.get("tag") if isinstance(rs, dict) else None
+                tag = tag if isinstance(tag, str) else None
                 if tag and tag in seen_tags:
                     continue
                 if tag:
@@ -199,7 +312,16 @@ def read_panel_routes():
                 rule_sets.append(rs)
     if rule_sets:
         out["rule_set"] = rule_sets
-    return (out, "+".join(sources)) if out else (None, None)
+    if not out:
+        return None, None, None
+    return out, "+".join(sources), None
+
+
+def read_panel_routes():
+    routes, source, error = _read_panel_routes()
+    if error:
+        print(f"sync: {error}")
+    return routes, source
 
 
 def build_link(client, hostname, ws_path):
@@ -212,15 +334,26 @@ def build_link(client, hostname, ws_path):
     )
 
 
+def _retry_after(headers):
+    """A numeric Retry-After in seconds, capped, or None."""
+    try:
+        value = float((headers or {}).get("Retry-After"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return max(0.0, min(value, RETRY_AFTER_CAP_SECONDS))
+
+
 def cf_request(env, method, path, body=None, attempts=3):
-    # One Cloudflare API call, retried with backoff on transient failure
-    # (network blip, 5xx, rate limit). A 404 (deleted namespace/account)
-    # or 403 (bad token) is not transient — report it at once instead of
-    # crashing with a traceback, so the caller prints a clean error.
-    # Never raises: the caller decides what a failed call means.
+    # One Cloudflare API call, retried with backoff only on transient
+    # failure (network blip, 408, 429, 5xx). Other 4xx -- 400 (bad
+    # request), 401/403 (bad token), 404 (gone) -- will fail identically
+    # on a retry, so report them at once instead of tripling the delay
+    # on every key. The HTTP status rides along so a DELETE caller can
+    # treat 404 as "already absent". Never raises.
     last = {"success": False,
             "errors": [{"code": -1, "message": "no attempt made"}]}
     for attempt in range(attempts):
+        delay = 2 * (attempt + 1)
         req = urllib.request.Request(
             CF_API + path,
             method=method,
@@ -231,21 +364,33 @@ def cf_request(env, method, path, body=None, attempts=3):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode())
+            with urllib.request.urlopen(req, timeout=CF_TIMEOUT_SECONDS) as resp:
+                result = json.loads(resp.read().decode())
+                if not isinstance(result, dict):
+                    raise ValueError("Cloudflare reply is not an object")
+                result.setdefault("http_status",
+                                  int(getattr(resp, "status", 200) or 200))
+                return result
         except urllib.error.HTTPError as e:
             try:
                 last = json.loads(e.read().decode())
+                if not isinstance(last, dict):
+                    raise ValueError("Cloudflare reply is not an object")
             except Exception:
                 last = {"success": False,
                         "errors": [{"code": e.code, "message": str(e)}]}
-            if e.code in (403, 404):
+            last["success"] = False
+            last["http_status"] = int(e.code)
+            if 400 <= e.code < 500 and e.code not in (408, 429):
                 return last
-        except Exception as e:  # URLError, timeout, ...
+            retry_after = _retry_after(e.headers)
+            if retry_after is not None:
+                delay = retry_after
+        except Exception as e:  # URLError, timeout, bad JSON, ...
             last = {"success": False,
                     "errors": [{"code": -1, "message": str(e)}]}
         if attempt < attempts - 1:
-            time.sleep(2 * (attempt + 1))
+            time.sleep(delay)
     return last
 
 
@@ -277,20 +422,83 @@ def save_run_state(prev, last_error):
         state = dict(prev or {})
         state["last_run"] = int(time.time())
         state["last_error"] = last_error
-        with open(HASHFILE, "w") as f:
-            json.dump(state, f)
-        os.chmod(HASHFILE, 0o600)
+        _atomic_write_json(HASHFILE, state)
     except Exception:
         pass
 
 
 def _load_prev():
-    if os.path.exists(HASHFILE):
-        try:
-            return json.load(open(HASHFILE))
-        except Exception:
-            return {}
-    return {}
+    """Previous state, type-checked field by field.
+
+    A hand-edited or half-corrupt state file (a list where a string
+    belongs, a string counter) must degrade to "unknown", never crash
+    the sync that would repair it. Unknown keys are dropped.
+    """
+    try:
+        with open(HASHFILE) as handle:
+            raw = json.load(handle)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    state = {}
+    for key in ("hash", "server_id", "server_code"):
+        if isinstance(raw.get(key), str):
+            state[key] = raw[key]
+    for key in ("vpn_host", "panel_host", "subjson", "routes_source",
+                "last_error"):
+        if raw.get(key) is None or isinstance(raw.get(key), str):
+            if key in raw:
+                state[key] = raw[key]
+    for key in ("uuids", "names"):
+        if isinstance(raw.get(key), list):
+            state[key] = sorted({x for x in raw[key] if isinstance(x, str)})
+    if isinstance(raw.get("sub_digests"), dict):
+        state["sub_digests"] = {
+            k: v for k, v in raw["sub_digests"].items()
+            if isinstance(k, str) and isinstance(v, str)}
+    if raw.get("panel_enabled") in ("0", "1"):
+        state["panel_enabled"] = raw["panel_enabled"]
+    if isinstance(raw.get("panel_host_absent"), bool):
+        state["panel_host_absent"] = raw["panel_host_absent"]
+    if "last_run" in raw:
+        state["last_run"] = max(0, _number(raw["last_run"]))
+    return state
+
+
+@contextlib.contextmanager
+def _sync_lock(timeout=None):
+    """Exclusive sync lock, waiting a bounded time.
+
+    The timer, the tunnel path unit, the watchdog and a manual
+    `sync-now` can all start a sync at once; without a lock two runs
+    read the same old state and the loser's state write resurrects
+    keys the winner deleted. Waiting (rather than skipping at once)
+    means a run triggered by a hostname change still syncs the fresh
+    hostname after the older run finishes; the bound means a wedged
+    run cannot queue syncs forever.
+    """
+    if timeout is None:
+        timeout = LOCK_TIMEOUT_SECONDS
+    handle = open(LOCKFILE, "a+")
+    acquired = False
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+        yield acquired
+    finally:
+        if acquired:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
 
 
 def main():
@@ -302,21 +510,51 @@ def main():
                          "overwritten by another server sharing it)")
     ap.add_argument("--hostname", default=None)
     args = ap.parse_args()
+    if args.dry_run:
+        return _run(args)
+    # Everything -- reading the old state included -- happens under the
+    # lock, so a queued run always starts from the previous run's state.
+    with _sync_lock() as acquired:
+        if not acquired:
+            print("sync: another sync is still running; skipping this run")
+            return 1
+        return _run(args)
 
+
+def _run(args):
     env = load_state()
     prev = _load_prev()
     hostname = args.hostname or tunnel_hostname()
-    if not hostname:
-        print("sync: no tunnel hostname yet, skipping")
-        if not args.dry_run:
-            save_run_state(prev, "no tunnel hostname yet")
-        return 0
-    panel_host = tunnel_hostname(PTLOG)
+    panel_enabled_bool = panel_tunnel_enabled()
+    panel_enabled = "1" if panel_enabled_bool else "0"
+    # A disabled panel tunnel, or one that has asked for a new tunnel
+    # and has no hostname yet, must not leave its dead hostname in KV:
+    # the fixed panel address would proxy to a tunnel that is gone.
+    # A log with no evidence either way (missing, or spam past the
+    # bounded tail) keeps the last confirmed hostname instead.
+    panel_must_delete = False
+    if not panel_enabled_bool:
+        panel_host, panel_must_delete = None, True
+    else:
+        log_host, awaiting = tunnel_hostname_state(PTLOG)
+        if awaiting:
+            panel_host, panel_must_delete = None, True
+        else:
+            panel_host = log_host or prev.get("panel_host")
     ws_path = env.get("WS_PATH", "")
     if not ws_path.startswith("/"):
         ws_path = "/" + ws_path
 
-    clients = read_clients()
+    # No VPN hostname, or an unreadable DB, must not stop the panel
+    # host/health keys publishing -- and "clients unknown" must never
+    # be published as "no clients".
+    clients, clients_error = [], None
+    if hostname:
+        try:
+            clients = read_clients()
+        except Exception as e:
+            clients_error = f"cannot read clients: {e}"
+    clients_known = bool(hostname) and clients_error is None
     uuid_name = {c["uuid"]: c["name"] for c in clients}
 
     def describe(key):
@@ -348,14 +586,14 @@ def main():
         # A name containing "/" would break the /sub/<id> path; skip it.
         if "/" not in c["name"]:
             name_keys[c["name"]] = b64
-    routes, routes_source = read_panel_routes()
+    routes, routes_source, routes_error = _read_panel_routes()
     routes_json = (json.dumps(routes, sort_keys=True, ensure_ascii=False)
                    if routes else None)
 
     digest = hashlib.sha256(
         json.dumps({"h": hostname, "ph": panel_host, "p": payload,
                     "n": name_keys, "r": routes_json, "s": server_id,
-                    "c": server_code},
+                    "c": server_code, "pe": panel_enabled},
                    sort_keys=True).encode()
     ).hexdigest()
 
@@ -363,6 +601,9 @@ def main():
         print(f"hostname: {hostname}")
         print(f"panel host: {panel_host}")
         print(f"clients: {len(clients)}")
+        for error in (clients_error, routes_error):
+            if error:
+                print(f"sync: {error}")
         worker_url = env.get("WORKER_URL", "").rstrip("/")
         sub_secret = env.get("SUB_SECRET", "")
         for c in clients:
@@ -382,89 +623,183 @@ def main():
         if routes_json:
             print(f"  {routes_json[:500]}")
         print(f"hash: {digest}")
-        return 0
-
-    if not args.force and prev.get("hash") == digest:
-        print("sync: unchanged, no KV writes")
-        if not args.dry_run:
-            save_run_state(prev, None)
-        return 0
+        return 1 if (clients_error or routes_error) else 0
 
     for key in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "KV_NAMESPACE_ID"):
         if not env.get(key):
             print(f"sync: missing {key} in state.env, cannot write KV")
             save_run_state(prev, f"missing {key} in state.env")
             return 1
+    if not hostname:
+        print("sync: no tunnel hostname yet; publishing panel/health only")
 
     ns = f"/accounts/{env['CF_ACCOUNT_ID']}/storage/kv/namespaces/{env['KV_NAMESPACE_ID']}"
-    first_err = None
-    for key, value in list(payload.items()) + list(name_keys.items()):
-        r = cf_request(env, "PUT", sub_key_path(ns, key), value)
-        if not r.get("success"):
-            # One bad client must not block the rest: record the
-            # failure, keep syncing the others, and return 1 with the
-            # OLD state at the end so the next run retries it.
-            err = f"KV PUT failed for {describe(key)}: {r.get('errors')}"
-            print(f"sync: {err}")
-            if first_err is None:
-                first_err = err
-    if first_err is not None:
-        save_run_state(prev, first_err)
-        return 1
-    for uuid in prev.get("uuids", []):
-        if uuid not in payload:
-            cf_request(env, "DELETE", sub_key_path(ns, uuid))
-    for nm in prev.get("names", []):
-        if nm not in name_keys:
-            cf_request(env, "DELETE", sub_key_path(ns, nm))
-    if server_id and prev.get("server_id") != server_id:
-        r = cf_request(env, "PUT", f"{ns}/values/server:id", server_id)
-        if not r.get("success"):
-            err = f"KV PUT server:id failed: {r.get('errors')}"
-            print(f"sync: {err}")
-            save_run_state(prev, err)
-            return 1
-        print(f"sync: server id stamped: {_mask(server_id)}")
-    if server_code and prev.get("server_code") != server_code:
-        r = cf_request(env, "PUT", f"{ns}/values/server:code", server_code)
-        if not r.get("success"):
-            err = f"KV PUT server:code failed: {r.get('errors')}"
-            print(f"sync: {err}")
-            save_run_state(prev, err)
-            return 1
-        print(f"sync: server code stamped: {server_code}")
-    if panel_host and prev.get("panel_host") != panel_host:
-        r = cf_request(env, "PUT", f"{ns}/values/panel:host", panel_host)
-        if not r.get("success"):
-            err = f"KV PUT panel:host failed: {r.get('errors')}"
-            print(f"sync: {err}")
-            save_run_state(prev, err)
-            return 1
-        # The address itself stays in panel-tunnel.log (and `show`); the
-        # journal only needs to know that it changed.
-        print("sync: panel host updated")
-    if routes_json and prev.get("subjson") != routes_json:
-        r = cf_request(env, "PUT", f"{ns}/values/panel:subjson", routes_json)
-        if not r.get("success"):
-            err = f"KV PUT panel:subjson failed: {r.get('errors')}"
-            print(f"sync: {err}")
-            save_run_state(prev, err)
-            return 1
-        print(f"sync: panel routes updated (from {routes_source})")
-    elif not routes_json and prev.get("subjson"):
-        cf_request(env, "DELETE", f"{ns}/values/panel:subjson")
-        print("sync: panel routes cleared (worker keeps built-in Iran bypass)")
+    # State moves only on a confirmed KV operation. A failed PUT keeps
+    # the old value/digest, a failed DELETE keeps the key tracked, so
+    # the next run retries exactly what did not land -- and every key
+    # is attempted, so one bad client cannot block the hosts, health,
+    # routing or the other clients. The overall hash is stamped only
+    # on a fully successful run.
+    state = dict(prev)
+    sub_digests = dict(prev.get("sub_digests") or {})
+    state["sub_digests"] = sub_digests
+    errors = []
+    operations = 0
 
-    save_run_state({"hash": digest, "uuids": sorted(payload),
-                    "names": sorted(name_keys),
-                    "panel_host": panel_host, "subjson": routes_json,
-                    "routes_source": routes_source,
-                    "server_id": server_id,
-                    "server_code": server_code}, None)
-    # The hostname is in tunnel.log and `show`; the journal line does
-    # not repeat it.
-    print(f"sync: wrote {len(payload)} subscription(s) "
-          f"(+{len(name_keys)} name keys)")
+    def put(path, value, error_prefix):
+        nonlocal operations
+        operations += 1
+        r = cf_request(env, "PUT", path, value)
+        if r.get("success"):
+            return True
+        errors.append(f"{error_prefix}: {r.get('errors')}")
+        print(f"sync: {errors[-1]}")
+        return False
+
+    def delete(path, error_prefix):
+        nonlocal operations
+        operations += 1
+        r = cf_request(env, "DELETE", path)
+        # 404 is the desired end state: the key is already absent.
+        if r.get("success") or r.get("http_status") == 404:
+            return True
+        errors.append(f"{error_prefix}: {r.get('errors')}")
+        print(f"sync: {errors[-1]}")
+        return False
+
+    # Hosts and health first: they are what recovery depends on, and a
+    # long client list must never delay or block them. --force writes
+    # every present key and deletes every absent one, fixed keys
+    # included, so a moved/shared KV ends up exactly as this server is.
+    if hostname:
+        if args.force or prev.get("vpn_host") != hostname:
+            if put(f"{ns}/values/vpn:host", hostname,
+                   "KV PUT vpn:host failed"):
+                state["vpn_host"] = hostname
+                print("sync: VPN host updated")
+        else:
+            state["vpn_host"] = hostname
+    if panel_host:
+        if (args.force or prev.get("panel_host") != panel_host
+                or prev.get("panel_host_absent")):
+            if put(f"{ns}/values/panel:host", panel_host,
+                   "KV PUT panel:host failed"):
+                state.update(panel_host=panel_host, panel_host_absent=False)
+                # The address stays in panel-tunnel.log (and `show`); the
+                # journal only needs to know that it changed.
+                print("sync: panel host updated")
+        else:
+            state.update(panel_host=panel_host, panel_host_absent=False)
+    elif args.force or (panel_must_delete and (
+            prev.get("panel_host") or not prev.get("panel_host_absent"))):
+        if delete(f"{ns}/values/panel:host", "KV DELETE panel:host failed"):
+            state.update(panel_host=None, panel_host_absent=True)
+            print("sync: panel host cleared")
+    elif panel_must_delete:
+        state.update(panel_host=None, panel_host_absent=True)
+    else:
+        state["panel_host"] = None
+    if args.force or prev.get("panel_enabled") != panel_enabled:
+        if put(f"{ns}/values/health:panel_enabled", panel_enabled,
+               "KV PUT health:panel_enabled failed"):
+            state["panel_enabled"] = panel_enabled
+    for field, kv_key, value in (("server_id", "server:id", server_id),
+                                 ("server_code", "server:code", server_code)):
+        if value:
+            if args.force or prev.get(field) != value:
+                if put(f"{ns}/values/{kv_key}", value,
+                       f"KV PUT {kv_key} failed"):
+                    state[field] = value
+                    print(f"sync: {kv_key} stamped: "
+                          f"{_mask(value) if field == 'server_id' else value}")
+        elif args.force:
+            # Only a force deletes identity keys: a missing CLIENT_UUID
+            # in an ordinary run is more likely a broken state.env than
+            # a request to un-stamp the namespace.
+            if delete(f"{ns}/values/{kv_key}", f"KV DELETE {kv_key} failed"):
+                state[field] = ""
+    if routes_error:
+        errors.append(routes_error)
+        print(f"sync: {routes_error}")
+    elif routes_json:
+        if args.force or prev.get("subjson") != routes_json:
+            if put(f"{ns}/values/panel:subjson", routes_json,
+                   "KV PUT panel:subjson failed"):
+                state.update(subjson=routes_json,
+                             routes_source=routes_source)
+                print(f"sync: panel routes updated (from {routes_source})")
+        else:
+            state.update(subjson=routes_json, routes_source=routes_source)
+    elif args.force or prev.get("subjson"):
+        if delete(f"{ns}/values/panel:subjson",
+                  "KV DELETE panel:subjson failed"):
+            state.update(subjson=None, routes_source=None)
+            print("sync: panel routes cleared "
+                  "(worker keeps built-in Iran bypass)")
+    else:
+        state.update(subjson=None, routes_source=None)
+
+    if clients_error:
+        errors.append(clients_error)
+        print(f"sync: {clients_error}")
+    if clients_known:
+        sub_values = {**payload, **name_keys}
+        if not sub_digests and prev.get("hash") == digest:
+            # State from before per-key digests, with the overall hash
+            # still matching: those keys are already in KV as-is.
+            sub_digests.update(
+                {k: hashlib.sha256(v.encode()).hexdigest()
+                 for k, v in sub_values.items()})
+        # Per-key digests: a panel host/health/routing change rewrites
+        # no subscription, and one changed client rewrites only its own
+        # keys. A VPN hostname change does rewrite them all -- the
+        # hostname is inside every link.
+        for key, value in sub_values.items():
+            key_digest = hashlib.sha256(value.encode()).hexdigest()
+            if not args.force and sub_digests.get(key) == key_digest:
+                continue
+            if put(sub_key_path(ns, key), value,
+                   f"KV PUT failed for {describe(key)}"):
+                sub_digests[key] = key_digest
+        tracked = {"uuids": set(payload), "names": set(name_keys)}
+        stale = {}
+        for field in ("uuids", "names"):
+            for key in prev.get(field, []):
+                if key not in sub_values:
+                    stale.setdefault(key, set()).add(field)
+        retained = set()
+        for key in sorted(stale):
+            if delete(sub_key_path(ns, key),
+                      f"KV DELETE failed for {describe(key)}"):
+                sub_digests.pop(key, None)
+            else:
+                # Still in KV as far as anyone knows: stay tracked (and
+                # keep the digest) so the delete is retried, not lost.
+                retained.add(key)
+                for field in stale[key]:
+                    tracked[field].add(key)
+        state["uuids"] = sorted(tracked["uuids"])
+        state["names"] = sorted(tracked["names"])
+        for key in list(sub_digests):
+            if key not in sub_values and key not in retained:
+                del sub_digests[key]
+
+    if not errors and clients_known:
+        state["hash"] = digest
+    save_run_state(state, errors[0] if errors else
+                   (None if hostname else "no tunnel hostname yet"))
+    if errors:
+        return 1
+    if not hostname:
+        return 0
+    if not operations:
+        print("sync: unchanged, no KV writes")
+    else:
+        # Hostnames stay in the tunnel logs and `show`; the journal
+        # line does not repeat them.
+        print(f"sync: {operations} KV update(s) "
+              f"({len(payload)} subscription(s), "
+              f"+{len(name_keys)} name keys)")
     return 0
 
 

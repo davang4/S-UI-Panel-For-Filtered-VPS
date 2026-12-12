@@ -16,6 +16,11 @@
 # after a new release breaks something. cloudflared stays pinned
 # (CFD_VERSION) with a checksum check, because it never needs features.
 set -u
+# Secrets live all over this install (state, DB, backups, logs): default
+# everything we create to owner-only. Binaries/scripts get an explicit
+# chmod +x/700, and systemd (root) reads 600 units fine. Existing files
+# keep their mode, so a re-run changes nothing already on disk.
+umask 077
 
 PANEL_PORT="${PANEL_PORT:-2095}"
 SUB_PORT="${SUB_PORT:-2096}"
@@ -25,7 +30,7 @@ CFD_VERSION="2026.11.2"
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.1.0"
+FILTERSUI_VERSION="1.3.0"
 if [ -n "${SUI_VERSION:-}" ]; then
   SUI_URL="https://github.com/alireza0/s-ui/releases/download/v${SUI_VERSION}/s-ui-linux-amd64.tar.gz"
 else
@@ -35,7 +40,7 @@ CFD_URL="https://github.com/cloudflare/cloudflared/releases/download/${CFD_VERSI
 CFD_SHA_URL="${CFD_URL}.sha256"
 # One Worker + KV namespace serves exactly ONE server. A second server
 # MUST use different names (same account and token are fine):
-#   WORKER_NAME=my-panel-2 KV_TITLE=my-panel-2 sudo -E bash install.sh install
+#   WORKER_NAME=example-panel-2 KV_TITLE=example-panel-2 sudo -E bash install.sh install
 # Sharing one Worker + KV between servers mixes their panel URLs,
 # subscription keys and SUB_SECRET — the symptom is a panel that
 # "doesn't come up" while the VPN configs keep working.
@@ -59,12 +64,18 @@ FILTERSUI_LINK="${SUI_FILTERSUI_LINK:-/usr/local/bin/filtersui}"
 # this installer needs already ticked (Workers Scripts Edit, Workers KV
 # Storage Edit, Account Settings Read, all accounts, all zones) — the
 # user only presses "Continue to summary" and "Create Token", then pastes
-# the token below. Same link format used successfully since 2026-11-23.
+# the token below.
 TOKEN_LINK="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=SUI-Panel-Sub"
 CF_API="https://api.cloudflare.com/client/v4"
+# Env-supplied Cloudflare credentials, captured before state.env (sourced
+# later) can overwrite them: an explicit new token must win over a stored
+# bad one, and is persisted only after it verifies (see deploy_worker).
+CF_API_TOKEN_REQ="${CF_API_TOKEN:-}"
+CF_ACCOUNT_ID_REQ="${CF_ACCOUNT_ID:-}"
 
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  TARGET_HOME=$(eval echo "~${SUDO_USER}")
+  TARGET_HOME=$(getent passwd "${SUDO_USER}" | cut -d: -f6)
+  [ -n "${TARGET_HOME}" ] || TARGET_HOME="${HOME:-/root}"
 else
   TARGET_HOME="${HOME:-/root}"
 fi
@@ -84,6 +95,14 @@ PANEL_TUN_UNIT="/etc/systemd/system/sui-panel-tunnel.service"
 SYNC_UNIT="/etc/systemd/system/sui-sync.service"
 TIMER_UNIT="/etc/systemd/system/sui-sync.timer"
 PATH_UNIT="/etc/systemd/system/sui-sync.path"
+WATCHDOG_UNIT="/etc/systemd/system/sui-watchdog.service"
+WATCHDOG_TIMER_UNIT="/etc/systemd/system/sui-watchdog.timer"
+# Overridable only so tests can prove running-process inspection without
+# touching a real process.
+PROC_ROOT="${SUI_PROC_ROOT:-/proc}"
+DB_PANEL_PORT=0
+DB_SUB_PORT=0
+DB_IN_PORT=0
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -103,6 +122,29 @@ port_listener() {
   # port_listener PORT — process name listening on it, or empty.
   ss -ltnp 2>/dev/null | grep ":${1} " | head -1 \
     | sed -n 's/.*users:(("\([^"]*\)".*/\1/p'
+}
+
+valid_port_value() {
+  case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 5 ] || return 1
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+validate_ports() {
+  # Fresh/env/state ports, before anything is created or changed: each
+  # numeric and in range, and all three distinct (numerically, so 02095
+  # still collides with 2095). DB ports are checked the same way in
+  # load_db_ports; resolve_port only moves a port that is already valid.
+  local v
+  for v in PANEL_PORT SUB_PORT IN_PORT; do
+    valid_port_value "${!v}" \
+      || die "${v}=${!v} is not a valid port (1-65535)"
+  done
+  if [ "$((10#${PANEL_PORT}))" = "$((10#${SUB_PORT}))" ] \
+     || [ "$((10#${PANEL_PORT}))" = "$((10#${IN_PORT}))" ] \
+     || [ "$((10#${SUB_PORT}))" = "$((10#${IN_PORT}))" ]; then
+    die "panel/subscription/inbound ports must be distinct: ${PANEL_PORT}/${SUB_PORT}/${IN_PORT}"
+  fi
 }
 
 valid_free_port() {
@@ -162,6 +204,7 @@ resolve_port() {
 }
 
 preflight() {
+  validate_ports
   if [ -r /etc/os-release ]; then
     . /etc/os-release
     case "${ID:-}" in
@@ -177,9 +220,12 @@ preflight() {
   if [ "${avail_kb}" -lt 1048576 ]; then
     die "less than 1GB free disk on ${TARGET_HOME} (free: $((avail_kb/1024))MB)"
   fi
-  resolve_port PANEL_PORT panel "${SUB_PORT}" "${IN_PORT}"
-  resolve_port SUB_PORT "subscription server" "${PANEL_PORT}" "${IN_PORT}"
-  resolve_port IN_PORT "VLESS inbound" "${PANEL_PORT}" "${SUB_PORT}"
+  # A port read from an existing s-ui DB is never silently moved because
+  # something happens to listen on it: the DB, state and units must stay
+  # one truth. The panel-squatter guard names that conflict later.
+  [ "${DB_PANEL_PORT}" = "1" ] || resolve_port PANEL_PORT panel "${SUB_PORT}" "${IN_PORT}"
+  [ "${DB_SUB_PORT}" = "1" ] || resolve_port SUB_PORT "subscription server" "${PANEL_PORT}" "${IN_PORT}"
+  [ "${DB_IN_PORT}" = "1" ] || resolve_port IN_PORT "VLESS inbound" "${PANEL_PORT}" "${SUB_PORT}"
   command -v curl >/dev/null 2>&1 || die "curl is required"
   command -v python3 >/dev/null 2>&1 || die "python3 is required"
   command -v systemctl >/dev/null 2>&1 || die "systemd is required"
@@ -203,6 +249,41 @@ download_sui() {
   return 0
 }
 
+download_cloudflared() {
+  # Download to cloudflared.new and swap it in only after verification,
+  # so a failed/corrupt download never touches an existing binary.
+  # The .sha256 sidecar's filename is NOT assumed (it names the release
+  # asset, not our .new file): the hash itself is parsed and compared.
+  # A checksum that is present and mismatches is fatal and the download
+  # is deleted. No sidecar (or no hash in it) stays a warning, as
+  # before: the pinned release over HTTPS is the fallback guarantee,
+  # and refusing would brick installs if the sidecar ever moves.
+  local new="${BIN}/cloudflared.new" side="${BIN}/cloudflared.new.sha256"
+  local want got
+  mkdir -p "${BIN}"
+  echo "downloading cloudflared ${CFD_VERSION}..."
+  curl -fL --retry 3 -o "${new}" "${CFD_URL}" \
+    || { rm -f "${new}"; echo "cloudflared download failed" >&2; return 1; }
+  want=""
+  if curl -fsL --retry 2 -o "${side}" "${CFD_SHA_URL}" 2>/dev/null; then
+    want=$(grep -oiE '[0-9a-f]{64}' "${side}" 2>/dev/null | head -1 | tr 'A-Z' 'a-z')
+  fi
+  rm -f "${side}"
+  if [ -n "${want}" ]; then
+    got=$(sha256sum "${new}" | awk '{print $1}')
+    if [ "${got}" != "${want}" ]; then
+      rm -f "${new}"
+      echo "cloudflared checksum mismatch — download deleted, refusing to install" >&2
+      return 1
+    fi
+    echo "cloudflared checksum OK"
+  else
+    echo "warning: cloudflared checksum file unavailable, skipping verification"
+  fi
+  chmod +x "${new}"
+  mv "${new}" "${BIN}/cloudflared"
+}
+
 download_binaries() {
   mkdir -p "${BIN}"
   if [ ! -x "${BIN}/sui" ]; then
@@ -211,22 +292,87 @@ download_binaries() {
     mv "${BIN}/sui.new" "${BIN}/sui"
   fi
   if [ ! -x "${BIN}/cloudflared" ]; then
-    echo "downloading cloudflared ${CFD_VERSION}..."
-    curl -fL --retry 3 -o "${BIN}/cloudflared" "${CFD_URL}" || die "cloudflared download failed"
-    chmod +x "${BIN}/cloudflared"
-    # cloudflared publishes a .sha256 sidecar; verify when it is available.
-    if curl -fsL --retry 2 -o "${BIN}/cloudflared.sha256" "${CFD_SHA_URL}" 2>/dev/null; then
-      (cd "${BIN}" && sha256sum -c cloudflared.sha256 >/dev/null 2>&1) \
-        || die "cloudflared checksum mismatch — refusing to install"
-      rm -f "${BIN}/cloudflared.sha256"
-      echo "cloudflared checksum OK"
-    else
-      echo "warning: cloudflared checksum file unavailable, skipping verification"
-    fi
+    download_cloudflared || die "cloudflared download failed"
   fi
   "${BIN}/sui" -v >/dev/null 2>&1 || die "sui binary does not run"
   "${BIN}/cloudflared" --version >/dev/null 2>&1 || die "cloudflared binary does not run"
   echo "binaries OK: s-ui $("${BIN}/sui" -v 2>/dev/null | head -1) / $("${BIN}/cloudflared" --version 2>/dev/null | head -1)"
+}
+
+db_recovery_state() {
+  # Existing DB, no state.env: print the identity that must be reused
+  # (client UUID/name, WS path, panel path, subscription secret, and
+  # whether a subURI existed), tab-separated. Return 1 when there is no
+  # existing client (a genuinely fresh install), 2 when clients exist
+  # but their identity cannot be proven -- the caller then stops rather
+  # than generating new values over addresses already in users' hands.
+  [ -f "${DBFILE}" ] || return 1
+  python3 - "${DBFILE}" <<'PYEOF'
+import json, re, sqlite3, sys
+
+def text(value):
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+def obj(value):
+    try:
+        parsed = json.loads(text(value) or "{}")
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "clients" not in tables:
+        raise SystemExit(1)
+    clients = []
+    for name, config in con.execute("SELECT name, config FROM clients"):
+        name = text(name) or ""
+        vless = obj(config).get("vless")
+        uuid = vless.get("uuid") if isinstance(vless, dict) else ""
+        if isinstance(uuid, str) and uuid:
+            clients.append((name, uuid.lower()))
+    if not clients:
+        raise SystemExit(1)
+    safe = [(n, u) for n, u in clients
+            if re.fullmatch(r"[A-Za-z0-9._-]+", n)
+            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", u)]
+    settings = {}
+    if "settings" in tables:
+        settings = {text(k): text(v) for k, v in
+                    con.execute("SELECT key,value FROM settings")}
+    ws = ""
+    if "inbounds" in tables:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(inbounds)")]
+        for row in con.execute("SELECT * FROM inbounds"):
+            row = dict(zip(cols, row))
+            options = obj(row.get("options")) or obj(row.get("config"))
+            if text(row.get("tag")) == "vless-ws-tunnel" or options.get("tag") == "vless-ws-tunnel":
+                transport = options.get("transport")
+                if isinstance(transport, dict):
+                    ws = transport.get("path") or ""
+                break
+    web = settings.get("webPath") or "/app/"
+    uri = settings.get("subURI") or ""
+    match = re.search(r"/sub/([^/]+)/?$", uri.rstrip("/"))
+    secret = match.group(1) if match else ""
+    if (not safe or not re.fullmatch(r"/[A-Za-z0-9._/-]+", ws or "")
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]*/", web)
+            or not re.fullmatch(r"[A-Za-z0-9._-]*", secret)):
+        raise SystemExit(2)
+    name, uuid = safe[0]
+    print("\t".join((uuid, name, ws, web, secret, "1" if uri else "0")))
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(2)
+PYEOF
 }
 
 gen_state() {
@@ -234,21 +380,41 @@ gen_state() {
     echo "keeping existing state from ${STATE}"
     return 0
   fi
-  local uuid rand pass user basepath secret first_client
-  uuid=$(cat /proc/sys/kernel/random/uuid)
-  rand=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-12)
+  local uuid rand pass user basepath secret first_client recovered rc ws_path
+  recovered=$(db_recovery_state); rc=$?
+  if [ "${rc}" = "2" ]; then
+    die "an existing s-ui DB has clients but its identity could not be recovered safely; restore state.env or a backup instead of generating new subscription addresses (nothing was changed)"
+  fi
   user="admin$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-4)"
   pass=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-20)
-  basepath="/p-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-12)/"
-  # Shared secret for subscription links (worker.js SUB_SECRET): s-ui builds
-  # panel links from the client NAME, and plain names are guessable, so the
-  # panel's subURI carries this secret and the worker rejects links without
-  # it. Override with SUB_SECRET env, or empty it to keep plain /sub/<id>.
-  secret="${SUB_SECRET:-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-16)}"
-  first_client="${FIRST_CLIENT_NAME:-main}"
+  if [ "${rc}" = "0" ]; then
+    # State was lost, the panel was not: reuse its client, WS path,
+    # panel path and subscription secret (empty stays empty for a
+    # no-secret install). Only panel credentials are newly generated,
+    # because the old password cannot be recovered from the DB.
+    uuid=$(printf '%s' "${recovered}" | cut -f1)
+    first_client=$(printf '%s' "${recovered}" | cut -f2)
+    ws_path=$(printf '%s' "${recovered}" | cut -f3)
+    basepath=$(printf '%s' "${recovered}" | cut -f4)
+    secret=$(printf '%s' "${recovered}" | cut -f5)
+    echo "recovered the existing panel identity from its DB; subscription addresses are unchanged (new panel credentials are in the SAVE block)"
+  else
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    rand=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-12)
+    ws_path="/${rand}-ws"
+    basepath="/p-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-12)/"
+    # Shared secret for subscription links (worker.js SUB_SECRET): s-ui
+    # builds panel links from the client NAME, and plain names are
+    # guessable, so the panel's subURI carries this secret and the
+    # worker rejects links without it. A non-empty SUB_SECRET env value
+    # overrides it; SUB_SECRET set but empty deliberately keeps plain
+    # /sub/<id> links.
+    secret="${SUB_SECRET-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-16)}"
+    first_client="${FIRST_CLIENT_NAME:-main}"
+  fi
   mkdir -p "${DIR}"
   {
-    echo "WS_PATH=/${rand}-ws"
+    echo "WS_PATH=${ws_path}"
     echo "CLIENT_UUID=${uuid}"
     echo "SERVER_CODE=${uuid%%-*}"
     echo "CLIENT_NAME=${first_client}"
@@ -270,49 +436,318 @@ load_state() {
 }
 
 set_state() {
-  # set_state KEY VALUE — update or append in state.env (keeps mode 600)
+  # set_state KEY VALUE — update or append in state.env (keeps mode 600).
+  # state.env is SOURCED by load_state, so a value may only contain
+  # characters that are inert in an unquoted shell assignment: no
+  # whitespace/newline, $, `, quotes, ; & | < > ( ) { } [ ] * ? ! # ~ \
+  # or ^. Everything this installer stores fits (tokens, ids, URLs,
+  # paths, ports, names, generated secrets); anything else is refused
+  # by name, never echoed. The write itself is python (no sed | & \
+  # injection), value in the environment not argv, one line per key,
+  # atomic replace at mode 600.
   local key="$1" val="$2"
-  if grep -q "^${key}=" "${STATE}" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=${val}|" "${STATE}"
-  else
-    echo "${key}=${val}" >> "${STATE}"
-  fi
-  chmod 600 "${STATE}"
+  case "${key}" in ''|[!A-Z_]*|*[!A-Z0-9_]*) die "refusing invalid state key" ;; esac
+  case "${val}" in
+    *[!A-Za-z0-9_@%+=:,./-]*)
+      die "refusing to store ${key}: value contains characters that are unsafe in state.env" ;;
+  esac
+  STATE_KEY="${key}" STATE_VAL="${val}" python3 - "${STATE}" <<'PYEOF' \
+    || die "could not write ${key} to ${STATE}"
+import os, sys
+path = sys.argv[1]
+key, val = os.environ["STATE_KEY"], os.environ["STATE_VAL"]
+lines = []
+if os.path.exists(path):
+    with open(path) as f:
+        lines = f.read().splitlines()
+out, done = [], False
+for line in lines:
+    if line.startswith(key + "="):
+        if not done:
+            out.append(f"{key}={val}"); done = True
+    else:
+        out.append(line)
+if not done:
+    out.append(f"{key}={val}")
+os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+tmp = path + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("\n".join(out) + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
 }
 
 load_db_ports() {
-  # Best-effort: on a re-run with a state file from before ports were
-  # stored, keep the panel bindings already in the s-ui DB instead of
-  # falling back to the defaults (which would move the panel). Anything
-  # it cannot read simply stays at the current value.
+  # Existing-install reconciliation. When an s-ui DB is present it is the
+  # source of truth for every port it contains, regardless of state.env or
+  # environment defaults. This must run on every re-install: checking only
+  # when PANEL_PORT was absent once left a custom inbound in the DB while
+  # state and the tunnel unit fell back to the default, a mismatch that
+  # stayed latent until the tunnel process restarted.
+  #
+  # Real s-ui schema: settings(key,value), and inbounds(id,type,tag,
+  # enable,tls_id,addrs,out_json,options) with options.listen_port. Older
+  # config/port JSON is accepted only as a fallback. No DB / no stored
+  # ports returns 1; a present-but-unparseable port stops clearly instead
+  # of silently inventing a default.
   [ -f "${DBFILE}" ] || return 1
-  command -v python3 >/dev/null 2>&1 || return 1
-  local out web sub inb
-  out=$(python3 - "${DBFILE}" <<'PYEOF' 2>/dev/null || true
-import sqlite3, json, sys
-con = sqlite3.connect(sys.argv[1])
-def get(k):
-    r = con.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
-    return r[0] if r else ""
-web, sub = get("webPort"), get("subPort")
-inb = ""
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to read the existing s-ui DB"
+  local out status web sub inb
+  out=$(python3 - "${DBFILE}" <<'PYEOF'
+import json, sqlite3, sys
+
+db = sys.argv[1]
 try:
-    for (cfg,) in con.execute("SELECT config FROM inbounds"):
-        j = json.loads(cfg)
-        if j.get("protocol") == "vless" and j.get("port"):
-            inb = str(j["port"]); break
-except Exception:
-    pass
-print(web, sub, inb)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+except Exception as exc:
+    print(f"cannot read existing s-ui DB: {exc}", file=sys.stderr)
+    raise SystemExit(3)
+
+def text(value):
+    # s-ui stores JSON columns as SQLite BLOBs; TEXT elsewhere. Bytes
+    # must be valid UTF-8, anything else stays invalid.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+def checked(value, label):
+    if isinstance(value, (bytes, bytearray)):
+        value = text(value)
+        if value is None:
+            print(f"existing s-ui DB has an unparseable {label} port", file=sys.stderr)
+            raise SystemExit(3)
+    if value is None or str(value).strip() == "":
+        return ""
+    try:
+        port = int(str(value).strip())
+    except ValueError:
+        print(f"existing s-ui DB has an unparseable {label} port", file=sys.stderr)
+        raise SystemExit(3)
+    if not 1 <= port <= 65535:
+        print(f"existing s-ui DB has an out-of-range {label} port", file=sys.stderr)
+        raise SystemExit(3)
+    return str(port)
+
+web = sub = inb = ""
+if "settings" in tables:
+    settings = {text(r[0]): r[1] for r in con.execute("SELECT key,value FROM settings")}
+    web = checked(settings.get("webPort"), "panel")
+    sub = checked(settings.get("subPort"), "subscription")
+
+if "inbounds" in tables:
+    rows = [dict(r) for r in con.execute("SELECT * FROM inbounds")]
+    def parsed(row):
+        for key in ("options", "config"):
+            raw = row.get(key)
+            if raw:
+                raw = text(raw)
+                if raw is None:
+                    return None
+                try:
+                    value = json.loads(raw)
+                except Exception:
+                    return None
+                if isinstance(value, dict):
+                    return value
+        return {}
+    candidates = []
+    for row in rows:
+        opts = parsed(row)
+        tag = text(row.get("tag")) or (opts or {}).get("tag")
+        if tag == "vless-ws-tunnel":
+            candidates.append((0 if row.get("enable") else 1, row, opts))
+    if not candidates:
+        # Pre-tag fallback only: an old VLESS config shape.
+        for row in rows:
+            opts = parsed(row)
+            if opts and (opts.get("protocol") == "vless" or opts.get("type") == "vless"):
+                candidates.append((0 if row.get("enable") else 1, row, opts))
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        opts = candidates[0][2]
+        if not opts:
+            print("existing vless-ws-tunnel inbound has unparseable options", file=sys.stderr)
+            raise SystemExit(3)
+        inb = checked(opts.get("listen_port") or opts.get("port"), "inbound")
+        if not inb:
+            print("existing vless-ws-tunnel inbound has no listen_port", file=sys.stderr)
+            raise SystemExit(3)
+print("\t".join((web, sub, inb)))
 PYEOF
-)
-  read -r web sub inb <<< "${out}"
-  [ -n "${web}" ] || return 1
-  PANEL_PORT="${web}"
-  [ -n "${sub}" ] && SUB_PORT="${sub}"
-  [ -n "${inb}" ] && IN_PORT="${inb}"
-  echo "keeping panel ports from the existing install: ${PANEL_PORT}/${SUB_PORT}/${IN_PORT}"
+  )
+  status=$?
+  [ "${status}" = "0" ] || die "existing s-ui DB ports could not be reconciled; nothing was changed"
+  # Restore pre-validation: the Python above has already proven every
+  # stored port parseable; do not merge a backup DB into live globals.
+  [ "${DB_PORTS_VALIDATE_ONLY:-0}" = "1" ] && return 0
+  web=$(printf '%s' "${out}" | cut -f1)
+  sub=$(printf '%s' "${out}" | cut -f2)
+  inb=$(printf '%s' "${out}" | cut -f3)
+  [ -n "${web}${sub}${inb}" ] || return 1
+  if [ -n "${web}" ]; then PANEL_PORT="${web}"; DB_PANEL_PORT=1; fi
+  if [ -n "${sub}" ]; then SUB_PORT="${sub}"; DB_SUB_PORT=1; fi
+  if [ -n "${inb}" ]; then IN_PORT="${inb}"; DB_IN_PORT=1; fi
+  valid_port_value "${PANEL_PORT}" && valid_port_value "${SUB_PORT}" \
+    && valid_port_value "${IN_PORT}" \
+    || die "reconciled panel/subscription/inbound ports are invalid"
+  if [ "${PANEL_PORT}" = "${SUB_PORT}" ] || [ "${PANEL_PORT}" = "${IN_PORT}" ] \
+     || [ "${SUB_PORT}" = "${IN_PORT}" ]; then
+    die "existing panel/subscription/inbound ports are not distinct: ${PANEL_PORT}/${SUB_PORT}/${IN_PORT}"
+  fi
+  echo "keeping ports from the existing s-ui DB: ${PANEL_PORT}/${SUB_PORT}/${IN_PORT}"
   return 0
+}
+
+ship_runtime_scripts() {
+  # Run from the install dir itself (sudo sui-vpn ...), the bundle IS
+  # the destination: cp would refuse "same file", so just prove the
+  # scripts are there. Otherwise copy the bundle's current ones in.
+  if [ "${BUNDLE_DIR}" != "${DIR}" ]; then
+    cp "${BUNDLE_DIR}/sync.py" "${BUNDLE_DIR}/sui_setup.py" \
+       "${BUNDLE_DIR}/watchdog.py" "${BUNDLE_DIR}/alerts.py" "${BUNDLE_DIR}/worker.js" \
+       "${BUNDLE_DIR}/tar-progress.sh" "${DIR}/" 2>/dev/null || return 1
+  else
+    local f
+    for f in sync.py sui_setup.py watchdog.py alerts.py worker.js tar-progress.sh; do
+      [ -f "${DIR}/${f}" ] || return 1
+    done
+  fi
+  chmod 700 "${DIR}/sync.py" "${DIR}/sui_setup.py" "${DIR}/watchdog.py" "${DIR}/alerts.py" \
+            "${DIR}/tar-progress.sh"
+}
+
+unit_file_state() {
+  systemctl show -p UnitFileState --value "$1" 2>/dev/null || true
+}
+
+panel_tunnel_disabled() {
+  case "$(unit_file_state sui-panel-tunnel)" in
+    disabled|masked|masked-runtime) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+running_tunnel_origin() {
+  # Print the localhost origin port in the running cloudflared command,
+  # or nothing when the process cannot be inspected. Never guesses.
+  local pid
+  pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+  case "${pid}" in ''|0|*[!0-9]*) return 1 ;; esac
+  [ -r "${PROC_ROOT}/${pid}/cmdline" ] || return 1
+  tr '\0' ' ' < "${PROC_ROOT}/${pid}/cmdline" \
+    | sed -n 's#.*http://127\.0\.0\.1:\([0-9][0-9]*\).*#\1#p'
+}
+
+ensure_tunnel_service() {
+  # ensure_tunnel_service SERVICE DESIRED_PORT LABEL [stale-only]
+  # Sets ENSURE_TUNNEL_STARTED=1 only when this call restarted/started it,
+  # so callers can wait for a changed hostname instead of the old log URL.
+  # enable --now alone leaves an already-running cloudflared on an old
+  # origin after the unit file changes. Restart only that tunnel when the
+  # running origin is proven different; if inspection is unavailable,
+  # say so and leave the process alone rather than churn a hostname.
+  local service="$1" desired="$2" label="$3" mode="${4:-}" origin
+  ENSURE_TUNNEL_STARTED=0
+  if systemctl is-active --quiet "${service}"; then
+    origin=$(running_tunnel_origin "${service}" || true)
+    if [ -n "${origin}" ] && [ "${origin}" != "${desired}" ]; then
+      echo "${label} tunnel was running on stale origin port ${origin}; restarting it on ${desired}"
+      systemctl restart "${service}" >/dev/null 2>&1 \
+        || die "failed to restart ${service} on the reconciled port"
+      ENSURE_TUNNEL_STARTED=1
+    elif [ -z "${origin}" ]; then
+      echo "warning: could not inspect the running ${label} tunnel origin; leaving it running"
+    fi
+    systemctl enable "${service}" >/dev/null 2>&1 || true
+  elif [ "${mode}" = "stale-only" ]; then
+    # Update paths fix a proven stale running tunnel; they do not
+    # resurrect a tunnel the operator deliberately stopped.
+    return 0
+  else
+    systemctl enable --now "${service}" >/dev/null 2>&1 \
+      || die "failed to start ${service}"
+    ENSURE_TUNNEL_STARTED=1
+  fi
+}
+
+fix_db_bindings() {
+  # The panel must stay localhost-only under its secret path even if the
+  # DB drifted (panel UI edit, a migration resetting settings, a restore
+  # from elsewhere). settings(key,value) is the known schema (see
+  # init_panel_db); no DB / no settings table is a no-op. webPath is
+  # pushed FROM state, exactly as install does — adopting a reset /app/
+  # would throw the secret path away. Only a real change writes, and a
+  # running panel is restarted so the fix takes effect now, not at the
+  # next reboot (restore stops services first, so it is not started here).
+  [ -f "${DBFILE}" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local status=0
+  python3 - "${DBFILE}" "${PANEL_BASE_PATH:-}" <<'PYEOF' || status=$?
+import sqlite3, sys
+db, web_path = sys.argv[1], sys.argv[2]
+def text(value):
+    # s-ui stores JSON columns as SQLite BLOBs; TEXT elsewhere. Bytes
+    # must be valid UTF-8, anything else stays invalid.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+try:
+    con = sqlite3.connect(db, timeout=5)
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "settings" not in tables:
+        raise SystemExit(0)
+    have = {text(r[0]): text(r[1]) for r in con.execute("SELECT key,value FROM settings")}
+    want = {"webListen": "127.0.0.1", "subListen": "127.0.0.1"}
+    if web_path.startswith("/") and web_path.endswith("/") and len(web_path) > 1:
+        want["webPath"] = web_path
+    changed = [k for k, v in want.items() if have.get(k) != v]
+    for k in changed:
+        cur = con.execute("UPDATE settings SET value=? WHERE key=?", (want[k], k))
+        if cur.rowcount == 0:
+            con.execute("INSERT INTO settings(key,value) VALUES(?,?)", (k, want[k]))
+    con.commit(); con.close()
+except SystemExit:
+    raise
+except Exception as exc:
+    print(f"warning: could not check panel bindings in the DB: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+raise SystemExit(10 if changed else 0)
+PYEOF
+  if [ "${status}" = "10" ]; then
+    echo "panel bindings in the DB were not localhost/secret-path; fixed"
+    if systemctl is-active --quiet sui-panel; then
+      systemctl restart sui-panel >/dev/null 2>&1 \
+        || echo "warning: bindings fixed in the DB but sui-panel did not restart; restart it manually"
+    fi
+  fi
+  return 0
+}
+
+reconcile_existing_install() {
+  # Restore/update path: DB ports -> state -> units, in that order.
+  # Bindings are fixed even when the DB carries no ports to adopt.
+  local had_ports=1
+  load_db_ports || had_ports=0
+  fix_db_bindings
+  [ "${had_ports}" = "1" ] || return 0
+  set_state PANEL_PORT "${PANEL_PORT}"
+  set_state SUB_PORT "${SUB_PORT}"
+  set_state IN_PORT "${IN_PORT}"
+  ship_runtime_scripts || true
+  write_units
 }
 
 ensure_base_path() {
@@ -440,36 +875,92 @@ Unit=sui-sync.service
 [Install]
 WantedBy=multi-user.target
 EOF
+  if [ -f "${DIR}/watchdog.py" ]; then
+    cat > "${WATCHDOG_UNIT}" <<EOF
+[Unit]
+Description=sui-vpn lightweight quick-tunnel watchdog
+After=network-online.target sui-panel.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=${DIR}
+ExecStart=/usr/bin/python3 ${DIR}/watchdog.py
+# A tiny VPS first: low priority, one bounded run, no panel/core action.
+# systemd does not overlap a oneshot unit with itself; watchdog.py also
+# takes a non-blocking lock against a manual run.
+Nice=10
+CPUWeight=20
+IOWeight=20
+# Worst case: 2 shows (5s) + 4 checks (14s) + gate (5s) + one restart
+# (30s) + hostname wait (46s) + one sync (60s) = about 165s.
+TimeoutStartSec=240
+# Root + NoNewPrivileges still talks to systemd over D-Bus; no setuid
+# helper is involved. PrivateTmp does not hide the install directory.
+NoNewPrivileges=true
+PrivateTmp=true
+EOF
+    cat > "${WATCHDOG_TIMER_UNIT}" <<EOF
+[Unit]
+Description=sui-vpn tunnel watchdog timer (every 2 minutes)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+RandomizedDelaySec=15
+AccuracySec=15
+Unit=sui-watchdog.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  fi
   systemctl daemon-reload
 }
 
 backup_before_change() {
-  # Snapshot the s-ui DB + state.env (+ last sync state) before a change
+  # Snapshot the s-ui DB + state.env (+ sync/alert state) before a change
   # that could touch them (update-sui, reinstall). No-op on a fresh
   # install (nothing to back up). Keeps the last 5 snapshots, mode 600.
   # Same caveat as `backup`: a live SQLite copy, taken while the panel
   # runs — good enough to restore from, like the manual backup.
-  local files=() stamp dest
+  # $1 (restore only) is a snapshot that must survive pruning: it is
+  # the file about to be restored, and the oldest of five would
+  # otherwise be deleted by the very snapshot taken to protect it.
+  local files=() stamp dest keep="${1:-}"
   [ -f "${DBFILE}" ] && files+=(db/s-ui.db)
   [ -f "${STATE}" ] && files+=(state.env)
   [ -f "${DIR}/sync-state.json" ] && files+=(sync-state.json)
+  # Alert credentials belong with the other mode-600 secrets; the whole
+  # snapshot is chmod 600 below, like the manual whole-directory backup.
+  [ -f "${DIR}/alerts.json" ] && files+=(alerts.json)
   [ "${#files[@]}" -gt 0 ] || return 0
-  mkdir -p "${DIR}/backups"
+  mkdir -p "${DIR}/backups" || return 1
   stamp=$(date +%Y%m%d-%H%M%S)
   dest="${DIR}/backups/pre-change-${stamp}.tar.gz"
+  # Never overwrite a snapshot from the same second (e.g. the very
+  # file a restore is about to read).
+  [ -e "${dest}" ] && dest="${DIR}/backups/pre-change-${stamp}-$$.tar.gz"
+  # Failure is the caller's to abort on: a change whose snapshot failed
+  # must not proceed as if it were protected.
   tar czf "${dest}" -C "${DIR}" "${files[@]}" 2>/dev/null \
-    || { echo "warning: pre-change backup failed"; return 0; }
+    || { rm -f "${dest}"; echo "pre-change backup failed" >&2; return 1; }
   chmod 600 "${dest}"
   echo "pre-change backup: ${dest}"
   ls -t "${DIR}"/backups/pre-change-*.tar.gz 2>/dev/null \
-    | tail -n +6 | xargs -r rm -f
+    | { if [ -n "${keep}" ]; then grep -Fvx -- "${keep}" || true; else cat; fi; } \
+    | tail -n +6 | xargs -r rm -f || true
+  return 0
 }
 
 _url_from_log() {
   [ -f "$1" ] || return 1
   python3 - "$1" <<'PYEOF'
-import re, sys
-text = open(sys.argv[1], errors="replace").read()
+import os, re, sys
+size = os.path.getsize(sys.argv[1])
+with open(sys.argv[1], "rb") as f:
+    f.seek(max(0, size - 262144))
+    text = f.read(262144).decode(errors="replace")
 idx = text.rfind("Requesting new quick Tunnel")
 seg = text[idx:] if idx >= 0 else text
 urls = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", seg)
@@ -482,23 +973,56 @@ tunnel_url() { _url_from_log "${TLOG}"; }
 panel_tunnel_url() { _url_from_log "${PTLOG}"; }
 
 wait_url() {
-  local i u
+  # wait_url [OLD_URL] — with OLD_URL, the old log hostname never counts.
+  local i u old="${1:-}"
   for i in $(seq 1 45); do
     u=$(tunnel_url)
-    [ -n "${u}" ] && return 0
+    [ -n "${u}" ] && [ "${u}" != "${old}" ] && return 0
     sleep 1
   done
   return 1
 }
 
 wait_panel_url() {
-  local i u
+  local i u old="${1:-}"
   for i in $(seq 1 45); do
     u=$(panel_tunnel_url)
-    [ -n "${u}" ] && return 0
+    [ -n "${u}" ] && [ "${u}" != "${old}" ] && return 0
     sleep 1
   done
   return 1
+}
+
+ensure_reconciled_tunnels() {
+  # Update paths: restart only a proven stale running tunnel, respect
+  # panel-off and deliberately inactive units, wait for the changed
+  # hostname, then sync once. Already-latest must not leave stale state.
+  local old_vpn old_panel changed=0
+  old_vpn=$(tunnel_url || true)
+  ensure_tunnel_service sui-tunnel "${IN_PORT}" VPN stale-only
+  if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
+    changed=1
+    wait_url "${old_vpn}" || echo "warning: VPN tunnel restarted; new URL not ready yet"
+  fi
+  if ! panel_tunnel_disabled; then
+    old_panel=$(panel_tunnel_url || true)
+    ensure_tunnel_service sui-panel-tunnel "${PANEL_PORT}" panel stale-only
+    if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
+      changed=1
+      wait_panel_url "${old_panel}" || echo "warning: panel tunnel restarted; new URL not ready yet"
+    fi
+  fi
+  if [ "${changed}" = "1" ]; then
+    python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"
+  fi
+  systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
+}
+
+vpn_healthy_code() {
+  # The WebSocket inbound root is 404; 400/405 also prove the origin.
+  # Every 5xx (including Cloudflare 520-527/530/531), 1016, 000,
+  # redirects, and unexpected codes fail.
+  case "$1" in 400|404|405) return 0 ;; *) return 1 ;; esac
 }
 
 wait_panel() {
@@ -546,7 +1070,7 @@ resolve_worker_names() {
 }
 
 random_name() {
-  # A random, prefix-free name: a letter + 10 hex chars, e.g. w687a1a960e.
+  # A random, prefix-free name: a letter + 10 hex chars, e.g. w0000000000.
   # No shared string, so no two repo users share a fingerprint in
   # their fixed address.
   printf 'w%s' "$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -609,14 +1133,34 @@ prompt_worker_name() {
     WORKER_NAME="${suggestion}"
   fi
   if [ -z "${KV_TITLE_REQ}" ]; then KV_TITLE="${WORKER_NAME}"; fi
-  set_state WORKER_NAME "${WORKER_NAME}"
-  set_state KV_TITLE "${KV_TITLE}"
+  # Not persisted yet: deploy_worker stores the names only after they
+  # are proven free (or this server's own), so a failed check cannot
+  # leave unverified names in state for the next run to trust.
 }
 
 current_subdomain() {
-  # Print the account's current workers.dev subdomain (or nothing).
-  cf_api GET "/accounts/${CF_ACCOUNT_ID}/workers/subdomain" 2>/dev/null \
-    | python3 -c "import sys,json;print((json.load(sys.stdin).get('result') or {}).get('subdomain',''))" 2>/dev/null
+  # Print the account's current workers.dev subdomain. Empty with
+  # return 0 only when Cloudflare proves there is none (404, or a
+  # successful empty result); return 2 when the call failed, so a
+  # transient outage can never be read as "none" and register a new
+  # subdomain over every existing address on the account.
+  local body code
+  body=$(curl -s --max-time 15 -w '
+%{http_code}' \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/subdomain" \
+    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+  code=$(printf '%s' "${body}" | tail -1)
+  case "${code}" in 200) : ;; 404) return 0 ;; *) return 2 ;; esac
+  printf '%s' "${body}" | head -n -1 | python3 -c "
+import sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+if d.get('success') is not True:
+    raise SystemExit(2)
+print((d.get('result') or {}).get('subdomain',''))
+" 2>/dev/null
 }
 
 put_subdomain() {
@@ -660,13 +1204,24 @@ register_subdomain() {
   # If the account already HAS one, a fresh interactive install asks
   # keep-or-change instead of silently keeping a name the user never
   # chose; a re-install keeps it silently.
-  local candidate tries suggestion answer
-  SUBDOMAIN=$(current_subdomain)
+  local candidate tries suggestion answer rc
+  SUBDOMAIN=$(current_subdomain); rc=$?
+  if [ "${rc}" = "2" ]; then
+    echo "could not check the account's workers.dev subdomain (Cloudflare unreachable or refused); refusing to guess or register a new one."
+    return 1
+  fi
   if [ -n "${SUBDOMAIN}" ]; then
     if [ "${FRESH_DEPLOY:-0}" = "1" ] && [ -t 0 ]; then
       ask_keep_or_change_subdomain || return 1
     fi
     return 0
+  fi
+  if [ "${FRESH_DEPLOY:-0}" != "1" ]; then
+    # An existing install already has an address in users' hands. If
+    # the account subdomain is gone, only an explicit change-subdomain
+    # may pick its replacement -- an ordinary redeploy never does.
+    echo "this account has no workers.dev subdomain, but this is an existing install; refusing to register a new address. Use: sudo sui-vpn change-subdomain <name>"
+    return 1
   fi
   if [ -n "${WORKERS_SUBDOMAIN:-}" ]; then
     candidate="$(printf '%s' "${WORKERS_SUBDOMAIN}" | tr 'A-Z' 'a-z')"
@@ -680,7 +1235,7 @@ register_subdomain() {
     fi
   fi
   if [ -t 0 ]; then
-    echo "This Cloudflare account has no workers.dev subdomain yet. It becomes part of your fixed address — pick a custom, unique name, not 'suisub' or anything from this repo, so one filter rule can't block every user at once."
+    echo "This Cloudflare account has no workers.dev subdomain yet. It becomes part of your fixed address — pick a custom, unique name, not a shared name or anything from this repo, so one filter rule can't block every user at once."
   fi
   tries=0
   while [ "${tries}" -lt 8 ]; do
@@ -712,36 +1267,45 @@ register_subdomain() {
 }
 
 worker_name_taken() {
-  # worker_name_taken NAME — 0 if a Worker with that name already exists.
+  # worker_name_taken NAME — 0 taken, 1 free (404 only), 2 unknown.
+  # 000/403/5xx must never read as "free": that is how a second server
+  # would silently take over another server's Worker during an outage.
   local code
   code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' \
     "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${1}" \
     -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo 000)
-  [ "${code}" = "200" ]
+  case "${code}" in 200) return 0 ;; 404) return 1 ;; *) return 2 ;; esac
 }
 
 kv_title_taken() {
-  # kv_title_taken TITLE — 0 if a KV namespace with that title exists.
+  # kv_title_taken TITLE — 0 taken, 1 free, 2 unknown (the list call
+  # failed or did not say success; an empty-looking error is not free).
   local found
   found=$(cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" 2>/dev/null \
     | KV_TITLE="$1" python3 -c "
 import sys,json,os
 d=json.load(sys.stdin)
-print(1 if any(n.get('title')==os.environ['KV_TITLE'] for n in d.get('result') or []) else 0)
+if d.get('success') is not True or not isinstance(d.get('result'), list):
+    print('unknown')
+else:
+    print(1 if any(n.get('title')==os.environ['KV_TITLE'] for n in d['result']) else 0)
 " 2>/dev/null)
-  [ "${found}" = "1" ]
+  case "${found}" in 1) return 0 ;; 0) return 1 ;; *) return 2 ;; esac
 }
 
 names_free() {
-  # names_free NAME — 0 if BOTH the Worker name and the KV title are free.
-  worker_name_taken "$1" && return 1
-  kv_title_taken "$1" && return 1
+  # names_free WORKER [KV] — 0 both free, 1 either taken, 2 unknown.
+  local rc
+  worker_name_taken "$1"; rc=$?
+  [ "${rc}" = "1" ] || return $((rc == 0 ? 1 : 2))
+  kv_title_taken "${2:-$1}"; rc=$?
+  [ "${rc}" = "1" ] || return $((rc == 0 ? 1 : 2))
   return 0
 }
 
 suggest_worker_names() {
   # Print the first free Worker/KV name, starting from the requested one
-  # (sui-sub -> sui-sub-2 -> sui-sub-3 ...; sui-sub-2 -> sui-sub-3 ...).
+  # (example -> example-2 -> example-3 ...; example-2 -> example-3 ...).
   local stem tail suffix candidate
   tail="${WORKER_NAME##*-}"
   case "${tail}" in
@@ -749,8 +1313,11 @@ suggest_worker_names() {
     *) stem="${WORKER_NAME%-*}"; suffix="${tail}" ;;
   esac
   candidate="${WORKER_NAME}"
+  local rc
   while :; do
-    if names_free "${candidate}"; then echo "${candidate}"; return 0; fi
+    names_free "${candidate}"; rc=$?
+    if [ "${rc}" = "0" ]; then echo "${candidate}"; return 0; fi
+    [ "${rc}" = "2" ] && return 2
     suffix=$((suffix + 1))
     [ "${suffix}" -gt 60 ] && return 1
     candidate="${stem}-${suffix}"
@@ -761,31 +1328,42 @@ ensure_unique_worker_names() {
   # A fresh install must never silently reuse another server's Worker +
   # KV: if the requested names are taken, say so and pick the next free
   # pair — or let the user type a name when interactive. One API token
-  # can therefore serve any number of panels (sui-sub, sui-sub-2, ...).
-  local suggestion answer requested="${WORKER_NAME}"
-  if [ -t 0 ]; then
-    while ! names_free "${WORKER_NAME}"; do
-      suggestion=$(suggest_worker_names) \
-        || die "could not find a free Worker/KV name; set WORKER_NAME and KV_TITLE explicitly"
-      echo "Worker name '${WORKER_NAME}' (or KV title '${KV_TITLE}') is already used by another install."
-      printf 'Enter a Worker name for this server, or press Enter to use %s: ' "${suggestion}"
-      read -r answer || answer=""
-      if [ -z "${answer}" ]; then
-        WORKER_NAME="${suggestion}"; KV_TITLE="${suggestion}"
-      else
-        WORKER_NAME="${answer}"; KV_TITLE="${answer}"
-      fi
-    done
-  else
-    if ! names_free "${WORKER_NAME}"; then
-      suggestion=$(suggest_worker_names) \
-        || die "could not find a free Worker/KV name; set WORKER_NAME and KV_TITLE explicitly"
-      echo "Worker name '${WORKER_NAME}' (or KV title '${KV_TITLE}') is already used by another install."
+  # can therefore serve any number of panels (example, example-2, ...).
+  # Unknown (000/403/5xx) fails closed: return 1 so the deploy stops
+  # with its fallback instead of guessing a name is free.
+  local suggestion answer requested="${WORKER_NAME}" requested_kv="${KV_TITLE}" rc
+  while :; do
+    names_free "${WORKER_NAME}" "${KV_TITLE}"; rc=$?
+    [ "${rc}" = "0" ] && break
+    if [ "${rc}" = "2" ]; then
+      echo "could not verify whether Worker '${WORKER_NAME}' / KV '${KV_TITLE}' are free (Cloudflare unreachable or refused); refusing to guess."
+      return 1
+    fi
+    suggestion=$(suggest_worker_names); rc=$?
+    if [ "${rc}" != "0" ]; then
+      echo "could not find a verified free Worker/KV name; check Cloudflare, or set WORKER_NAME and KV_TITLE explicitly"
+      return 1
+    fi
+    echo "Worker name '${WORKER_NAME}' (or KV title '${KV_TITLE}') is already used by another install."
+    if [ ! -t 0 ]; then
       echo "non-interactive shell: using '${suggestion}' for this server automatically."
       WORKER_NAME="${suggestion}"; KV_TITLE="${suggestion}"
+      break
     fi
-  fi
-  if [ "${WORKER_NAME}" != "${requested}" ]; then
+    printf 'Enter a Worker name for this server, or press Enter to use %s: ' "${suggestion}"
+    read -r answer || answer=""
+    if [ -z "${answer}" ]; then
+      WORKER_NAME="${suggestion}"; KV_TITLE="${suggestion}"
+      break
+    fi
+    answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z')"
+    if ! valid_worker_name "${answer}"; then
+      echo "'${answer}' is not a valid Worker/KV name (starts with a letter; letters, digits, hyphens, underscores; up to 63 chars)."
+      continue
+    fi
+    WORKER_NAME="${answer}"; KV_TITLE="${answer}"
+  done
+  if [ "${WORKER_NAME}" != "${requested}" ] || [ "${KV_TITLE}" != "${requested_kv}" ]; then
     set_state WORKER_NAME "${WORKER_NAME}"
     set_state KV_TITLE "${KV_TITLE}"
     echo "this server will use Worker '${WORKER_NAME}' and KV '${KV_TITLE}'"
@@ -793,9 +1371,27 @@ ensure_unique_worker_names() {
 }
 
 stored_ns_title() {
-  # stored_ns_title NS_ID — print the title of that KV namespace (or empty).
-  cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}" 2>/dev/null \
-    | python3 -c "import sys,json;print((json.load(sys.stdin).get('result') or {}).get('title',''))" 2>/dev/null
+  # stored_ns_title NS_ID — print that namespace's title. Return 1 when
+  # Cloudflare proves it gone (404), 2 when the call failed: an outage
+  # must never look like a mismatched id and move a live Worker to a
+  # different namespace.
+  local body code
+  body=$(curl -s --max-time 15 -w '
+%{http_code}' \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}" \
+    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+  code=$(printf '%s' "${body}" | tail -1)
+  case "${code}" in 200) : ;; 404) return 1 ;; *) return 2 ;; esac
+  printf '%s' "${body}" | head -n -1 | python3 -c "
+import sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+if d.get('success') is not True or not isinstance(d.get('result'), dict):
+    raise SystemExit(2)
+print(d['result'].get('title',''))
+" 2>/dev/null
 }
 
 kv_reuse_allowed() {
@@ -814,7 +1410,7 @@ server_code() {
   # server:code next to server:id — so the installer can recognise this
   # server's Worker + KV on Cloudflare even when state.env is gone.
   # Usage: server_code (reads CLIENT_UUID).
-  printf '%s' "${CLIENT_UUID%%-*}"
+  local u="${CLIENT_UUID:-}"; printf '%s' "${u%%-*}"
 }
 
 local_client_uuids() {
@@ -823,14 +1419,26 @@ local_client_uuids() {
   [ -f "${DBFILE}" ] || return 0
   python3 - "${DBFILE}" <<'PYEOF' 2>/dev/null
 import json, sqlite3, sys
+def text(value):
+    # s-ui stores JSON columns as SQLite BLOBs; TEXT elsewhere. Bytes
+    # must be valid UTF-8, anything else stays invalid.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
 try:
     con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
     for (cfg,) in con.execute("SELECT config FROM clients"):
         try:
-            uuid = (json.loads(cfg or "{}").get("vless") or {}).get("uuid", "")
+            obj = json.loads(text(cfg) or "{}")
+            vless = obj.get("vless") if isinstance(obj, dict) else None
+            uuid = vless.get("uuid") if isinstance(vless, dict) else ""
         except Exception:
             uuid = ""
-        if uuid:
+        if isinstance(uuid, str) and uuid:
             print(uuid.lower())
 except Exception:
     pass
@@ -845,10 +1453,20 @@ panel_sub_secret() {
   [ -f "${DBFILE}" ] || return 0
   python3 - "${DBFILE}" <<'PYEOF' 2>/dev/null
 import re, sqlite3, sys
+def text(value):
+    # s-ui stores JSON columns as SQLite BLOBs; TEXT elsewhere. Bytes
+    # must be valid UTF-8, anything else stays invalid.
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
 try:
     con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
     row = con.execute("SELECT value FROM settings WHERE key='subURI'").fetchone()
-    uri = (row or [""])[0] or ""
+    uri = text((row or [""])[0]) or ""
     m = re.search(r"/sub/([^/]+)/?$", uri.rstrip("/"))
     if m:
         print(m.group(1))
@@ -857,15 +1475,107 @@ except Exception:
 PYEOF
 }
 
+panel_sub_uri() {
+  # Print the panel's stored subURI, or nothing. Read-only; BLOB-safe.
+  [ -f "${DBFILE}" ] || return 0
+  python3 - "${DBFILE}" <<'PYEOF' 2>/dev/null
+import sqlite3, sys
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    row = con.execute("SELECT value FROM settings WHERE key='subURI'").fetchone()
+    value = (row or [""])[0]
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8")
+    if isinstance(value, str):
+        print(value)
+except Exception:
+    pass
+PYEOF
+}
+
+workers_dev_identity() {
+  # workers_dev_identity URL — print "<worker> <subdomain>" for a
+  # https://<worker>.<subdomain>.workers.dev[/...] address, else nothing.
+  printf '%s' "${1:-}" \
+    | sed -n 's#^https://\([A-Za-z0-9][A-Za-z0-9_-]*\)\.\([a-z0-9][a-z0-9-]*\)\.workers\.dev\(/.*\)\{0,1\}$#\1 \2#p'
+}
+
+reconcile_sub_secret() {
+  # The subscription secret is never generated or rotated here. A
+  # SUB_SECRET line in state.env (including an empty one) wins exactly
+  # as stored -- an ambient env value must not leak into the subURI
+  # while alerts.py builds the Worker binding from the file. A legacy
+  # state file with no line recovers the secret from the panel subURI
+  # (empty for plain /sub/ links) and records it, so the Worker binding
+  # and the subURI always describe the same existing address.
+  if grep -q '^SUB_SECRET=' "${STATE}" 2>/dev/null; then
+    SUB_SECRET=$(grep '^SUB_SECRET=' "${STATE}" | tail -n 1 | cut -d= -f2-)
+  else
+    SUB_SECRET=$(panel_sub_secret)
+    set_state SUB_SECRET "${SUB_SECRET}"
+  fi
+}
+
+local_client_name() {
+  # local_client_name UUID — the exact DB client name for that UUID
+  # when it is safe to store in state.env, else nothing.
+  [ -f "${DBFILE}" ] || return 0
+  python3 - "${DBFILE}" "${1:-}" <<'PYEOF' 2>/dev/null
+import json, re, sqlite3, sys
+def text(value):
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    for name, config in con.execute("SELECT name, config FROM clients"):
+        try:
+            vless = json.loads(text(config) or "{}").get("vless") or {}
+        except Exception:
+            continue
+        if str(vless.get("uuid", "")).lower() == sys.argv[2].lower():
+            name = text(name) or ""
+            if re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                print(name)
+            break
+except Exception:
+    pass
+PYEOF
+}
+
+kv_namespace_id_by_title() {
+  # Print the id of the namespace with this title, or nothing when a
+  # successful list proves it absent. Return 2 when the list itself
+  # failed: an outage must never read as "absent" and create a second
+  # namespace under a live Worker.
+  cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" 2>/dev/null \
+    | KV_TITLE="$1" python3 -c "
+import sys,json,os
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+if d.get('success') is not True or not isinstance(d.get('result'), list):
+    raise SystemExit(2)
+for n in d['result']:
+    if n.get('title')==os.environ['KV_TITLE']:
+        print(n.get('id','')); break
+" 2>/dev/null
+}
+
 kv_get_value() {
-  # kv_get_value NS_ID KEY — print the raw KV value, or nothing when the
-  # key does not exist (404) or the call fails.
+  # kv_get_value NS_ID KEY — print the raw KV value; nothing on 404,
+  # return 2 when the call itself failed (000/403/5xx), so ownership
+  # callers can fail closed instead of reading an outage as "no owner".
   local body code
   body=$(curl -s --max-time 15 -w '\n%{http_code}' \
     "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}/values/${2}" \
     -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
-  [ "${code}" = "200" ] || return 0
+  case "${code}" in 200) : ;; 404) return 0 ;; *) return 2 ;; esac
   printf '%s' "${body}" | head -n -1
 }
 
@@ -876,26 +1586,29 @@ find_own_namespace() {
   # code), or nothing. Used when state.env has no stored names: the
   # installer adopts this server's existing Worker + KV instead of
   # creating new ones from scratch.
-  local uuids ns_list ns_id title sid code
+  local uuids ns_list ns_id title sid code rc
   uuids=$(local_client_uuids)
   [ -n "${uuids}" ] || return 1
   ns_list=$(cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" 2>/dev/null \
     | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
-for n in d.get('result') or []:
+if d.get('success') is not True or not isinstance(d.get('result'), list):
+    raise SystemExit(2)
+for n in d['result']:
     print(n.get('id',''), n.get('title',''))
-" 2>/dev/null)
+" 2>/dev/null); rc=$?
+  [ "${rc}" = "0" ] || return 2
   [ -n "${ns_list}" ] || return 1
   while read -r ns_id title; do
     [ -n "${ns_id}" ] || continue
-    sid=$(kv_get_value "${ns_id}" "server:id")
-    if [ -n "${sid}" ] && printf '%s\n' "${uuids}" | grep -qx "${sid}"; then
+    sid=$(kv_get_value "${ns_id}" "server:id"); [ "$?" = "2" ] && return 2
+    if [ -n "${sid}" ] && printf '%s\n' "${uuids}" | grep -Fqx "${sid}"; then
       echo "${ns_id} ${title}"
       return 0
     fi
-    code=$(kv_get_value "${ns_id}" "server:code")
-    if [ -n "${code}" ] && printf '%s\n' "${uuids}" | cut -d- -f1 | grep -qx "${code}"; then
+    code=$(kv_get_value "${ns_id}" "server:code"); [ "$?" = "2" ] && return 2
+    if [ -n "${code}" ] && printf '%s\n' "${uuids}" | cut -d- -f1 | grep -Fqx "${code}"; then
       echo "${ns_id} ${title}"
       return 0
     fi
@@ -910,19 +1623,22 @@ worker_own_namespace() {
   # Worker belongs to THIS server (the namespace titled NAME carries
   # our server:id), or nothing. Used when a requested Worker name is
   # taken: our own worker is adopted, another server's is not.
-  local ns_id sid
+  local ns_id sid rc
   ns_id=$(cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" 2>/dev/null \
     | KV_TITLE="$1" python3 -c "
 import sys,json,os
 d=json.load(sys.stdin)
-for n in d.get('result') or []:
+if d.get('success') is not True or not isinstance(d.get('result'), list):
+    raise SystemExit(2)
+for n in d['result']:
     if n.get('title')==os.environ['KV_TITLE']:
         print(n.get('id','')); break
-" 2>/dev/null)
+" 2>/dev/null); rc=$?
+  [ "${rc}" = "0" ] || return 2
   [ -n "${ns_id}" ] || return 1
-  sid=$(kv_get_value "${ns_id}" "server:id")
+  sid=$(kv_get_value "${ns_id}" "server:id"); [ "$?" = "2" ] && return 2
   [ -n "${sid}" ] || return 1
-  printf '%s\n' "$(local_client_uuids)" | grep -qx "${sid}" || return 1
+  printf '%s\n' "$(local_client_uuids)" | grep -Fqx "${sid}" || return 1
   echo "${ns_id}"
 }
 
@@ -938,12 +1654,16 @@ guard_namespace_owner() {
     -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
   existing=$(printf '%s' "${body}" | head -n -1)
+  if [ "${code}" != "200" ] && [ "${code}" != "404" ]; then
+    echo "ERROR: could not verify this KV namespace's owner (HTTP ${code}); refusing to use it."
+    return 1
+  fi
   if [ "${code}" = "200" ] && [ -n "${existing}" ] \
-     && [ -n "${CLIENT_UUID:-}" ] && [ "${existing}" != "${CLIENT_UUID}" ]; then
+     && [ "${existing}" != "${CLIENT_UUID:-}" ]; then
     echo "ERROR: this KV namespace already belongs to another server (server:id ${existing}; this server's code is $(server_code))."
     echo "Sharing one Worker + KV between servers mixes their panel URLs and subscriptions."
     echo "Give this server its own names and re-run, e.g.:"
-    echo "  WORKER_NAME=sui-sub-2 KV_TITLE=sui-sub-2 sudo -E bash install.sh deploy-worker"
+    echo "  WORKER_NAME=example-panel-2 KV_TITLE=example-panel-2 sudo -E bash install.sh deploy-worker"
     return 1
   fi
   return 0
@@ -968,10 +1688,46 @@ remove_global_command() {
   rm -f "${GLOBAL_LINK}" "${FILTERSUI_LINK}"
 }
 
+configure_alert_cron() {
+  # Optional external monitor. No alerts.json: touch nothing, so existing
+  # installs are unchanged. Enabled: one two-minute Cron Trigger (Workers
+  # Free allows five per account). Disabled config: remove this Worker's
+  # schedules. Cloudflare API: PUT .../workers/scripts/<name>/schedules.
+  local state=0 body resp ok
+  python3 "${DIR}/alerts.py" enabled >/dev/null 2>&1 || state=$?
+  [ "${state}" = "2" ] && return 0
+  if [ "${state}" = "0" ]; then body='[{"cron":"*/2 * * * *"}]'; else body='[]'; fi
+  resp=$(cf_api PUT "/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}/schedules" "${body}")
+  ok=$(printf '%s' "${resp}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('success'))" 2>/dev/null)
+  [ "${ok}" = "True" ] || { echo "alert cron update failed (check Workers Scripts Edit and the account cron limit)"; return 1; }
+  if [ "${state}" = "0" ]; then echo "external alert monitor: every 2 minutes"; else echo "external alert monitor: off"; fi
+}
+
+verify_cf_token() {
+  # Verify CF_API_TOKEN with Cloudflare and persist it ONLY on success,
+  # so a typo'd token never overwrites a stored working one and an
+  # env-supplied token is remembered for the sync timer. Returns 1
+  # (nothing stored) on any failure, including an unreachable API.
+  local verify tok_ok
+  verify=$(cf_api GET "/user/tokens/verify")
+  tok_ok=$(printf '%s' "${verify}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('success'))" 2>/dev/null)
+  if [ "${tok_ok}" != "True" ]; then
+    echo "Cloudflare token check failed: ${verify}"
+    echo "Check the token and its permissions (Account > Workers Scripts > Edit,"
+    echo "Account > Workers KV Storage > Edit), then re-run deploy-worker."
+    return 1
+  fi
+  set_state CF_API_TOKEN "${CF_API_TOKEN}"
+}
+
 deploy_worker() {
   # Prompts for CF token + account id (hidden), deploys worker + KV.
   # On any failure: print fallback steps and return 1 (install continues).
   load_state
+  # An explicit env token/account wins over stored ones (rotation, or
+  # fixing a bad stored token); both are persisted only after verify.
+  [ -n "${CF_API_TOKEN_REQ:-}" ] && CF_API_TOKEN="${CF_API_TOKEN_REQ}"
+  [ -n "${CF_ACCOUNT_ID_REQ:-}" ] && CF_ACCOUNT_ID="${CF_ACCOUNT_ID_REQ}"
   if [ -z "${CF_API_TOKEN:-}" ]; then
     echo ""
     echo "Cloudflare API token needed for the Workers subscription."
@@ -983,22 +1739,12 @@ deploy_worker() {
     echo "Account > Account Settings > Read"
     read -r -s -p "Paste Cloudflare API token (hidden): " CF_API_TOKEN; echo ""
     [ -n "${CF_API_TOKEN}" ] || { echo "no token given; skipping worker deploy"; return 1; }
-    set_state CF_API_TOKEN "${CF_API_TOKEN}"
   fi
   export CF_API_TOKEN
 
-  # Verify the token before doing anything else, so a wrong token or a
-  # token without Workers permissions fails here with a clear message
-  # instead of halfway through the deploy.
-  local verify tok_ok
-  verify=$(cf_api GET "/user/tokens/verify")
-  tok_ok=$(printf '%s' "${verify}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('success'))" 2>/dev/null)
-  if [ "${tok_ok}" != "True" ]; then
-    echo "Cloudflare token check failed: ${verify}"
-    echo "Check the token and its permissions (Account > Workers Scripts > Edit,"
-    echo "Account > Workers KV Storage > Edit), then re-run deploy-worker."
-    return 1
-  fi
+  # Verify before doing (or storing) anything else, so a wrong token
+  # fails here with a clear message instead of halfway through.
+  verify_cf_token || return 1
 
   # Pick the account automatically: most tokens see exactly one account.
   # With several, list them and ask which one; with none, the token is
@@ -1019,16 +1765,27 @@ deploy_worker() {
       return 1
     fi
     [ -n "${CF_ACCOUNT_ID}" ] || { echo "no account id given; skipping worker deploy"; return 1; }
-    set_state CF_ACCOUNT_ID "${CF_ACCOUNT_ID}"
   fi
+  # Persist env-supplied ids too (token already verified above). The
+  # account itself is not probed: a token without Account Settings Read
+  # can still deploy Workers, and probing would break such installs;
+  # a wrong id fails the namespace call below without touching anything.
+  set_state CF_ACCOUNT_ID "${CF_ACCOUNT_ID}"
   export CF_ACCOUNT_ID
 
   # Effective Worker/KV names (explicit env > stored > defaults). A
   # second server needs different names — see the comment at the top.
+  # Nothing is persisted yet: storing the fallback defaults before
+  # self-recognition once meant a single failed Cloudflare check left
+  # them in state, and the next run trusted them instead of adopting
+  # this server's real Worker + KV.
   resolve_worker_names
-  set_state WORKER_NAME "${WORKER_NAME}"
-  set_state KV_TITLE "${KV_TITLE}"
-  [ -z "${SERVER_CODE:-}" ] && set_state SERVER_CODE "$(server_code)"
+  reconcile_sub_secret
+  local existing_uri existing_identity
+  existing_uri=$(panel_sub_uri)
+  existing_identity=$(workers_dev_identity "${existing_uri}")
+  [ -n "${existing_identity}" ] \
+    || existing_identity=$(workers_dev_identity "${WORKER_URL:-}")
 
   # Self-recognition: when this server has no stored names (state.env
   # lost, or a DB restored without it), do not create a new Worker + KV
@@ -1036,8 +1793,13 @@ deploy_worker() {
   # namespace that belongs to this server still carries its server:id
   # — find it and adopt it, so the fixed address never changes.
   if [ -z "${STORED_WORKER_NAME}" ]; then
-    local own_ns own_title own_sid own_code
-    if own_ns=$(find_own_namespace); then
+    local own_ns own_title own_sid own_code own_rc own_name
+    own_ns=$(find_own_namespace); own_rc=$?
+    if [ "${own_rc}" = "2" ]; then
+      echo "could not check Cloudflare for this server's existing Worker + KV; refusing to create new ones blind."
+      return 1
+    fi
+    if [ "${own_rc}" = "0" ]; then
       own_title="${own_ns#* }"
       own_ns="${own_ns%% *}"
       own_sid=$(kv_get_value "${own_ns}" "server:id")
@@ -1049,20 +1811,41 @@ deploy_worker() {
           own_sid=$(local_client_uuids | awk -F- -v c="${own_code}" '$1 == c { print; exit }')
         fi
       fi
-      WORKER_NAME="${own_title}"
+      # The KV title is not necessarily the Worker name: the address
+      # already in users' hands (panel subURI, else stored WORKER_URL)
+      # names the Worker; the namespace keeps its own title and id.
+      WORKER_NAME="${existing_identity%% *}"
+      [ -n "${WORKER_NAME}" ] || WORKER_NAME="${own_title}"
       KV_TITLE="${own_title}"
       KV_NAMESPACE_ID="${own_ns}"
       CLIENT_UUID="${own_sid:-${CLIENT_UUID}}"
-      SUB_SECRET=$(panel_sub_secret)
-      set_state WORKER_NAME "${WORKER_NAME}"
-      set_state KV_TITLE "${KV_TITLE}"
+      own_name=$(local_client_name "${CLIENT_UUID}")
+      [ -n "${own_name}" ] && CLIENT_NAME="${own_name}"
+      # Only a stored subURI may replace the secret; with none, the
+      # state secret stands (never blanked, never regenerated).
+      if [ -n "${existing_uri}" ]; then SUB_SECRET=$(panel_sub_secret); fi
       set_state KV_NAMESPACE_ID "${KV_NAMESPACE_ID}"
       set_state CLIENT_UUID "${CLIENT_UUID}"
+      [ -n "${CLIENT_NAME:-}" ] && set_state CLIENT_NAME "${CLIENT_NAME}"
       set_state SUB_SECRET "${SUB_SECRET}"
       set_state SERVER_CODE "$(server_code)"
       STORED_WORKER_NAME="${WORKER_NAME}"
       STORED_KV_TITLE="${KV_TITLE}"
       echo "found this server's existing Worker + KV on Cloudflare (server code $(server_code)) — reusing them, no new address."
+    elif [ -n "${existing_identity}" ] && [ -z "${WORKER_NAME_REQ}" ] && [ -z "${KV_TITLE_REQ}" ]; then
+      # No server:id stamp to recognise (a legacy namespace), but the
+      # panel subURI / stored URL still proves the existing address.
+      # Reuse that Worker name and secret exactly instead of treating
+      # this as a fresh install and inventing a new address.
+      WORKER_NAME="${existing_identity%% *}"
+      KV_TITLE="${STORED_KV_TITLE:-${WORKER_NAME}}"
+      if [ -n "${existing_uri}" ]; then
+        SUB_SECRET=$(panel_sub_secret)
+        set_state SUB_SECRET "${SUB_SECRET}"
+      fi
+      STORED_WORKER_NAME="${WORKER_NAME}"
+      STORED_KV_TITLE="${KV_TITLE}"
+      echo "recovered this server's existing Worker address from the panel; reusing it, no new address."
     fi
   fi
 
@@ -1076,6 +1859,7 @@ deploy_worker() {
   # name — it would be the first label of every user's fixed address.
   if [ -z "${STORED_WORKER_NAME}" ] && [ -z "${WORKER_NAME_REQ}" ]; then
     CURRENT_SUBDOMAIN=$(current_subdomain)
+    [ "$?" = "2" ] && { echo "could not check the account's workers.dev subdomain; refusing to guess."; return 1; }
     prompt_worker_name
   fi
 
@@ -1085,19 +1869,31 @@ deploy_worker() {
   if [ -z "${STORED_WORKER_NAME}" ] \
      || { [ -n "${WORKER_NAME_REQ}" ] && [ "${WORKER_NAME_REQ}" != "${STORED_WORKER_NAME}" ]; } \
      || { [ -n "${KV_TITLE_REQ}" ] && [ "${KV_TITLE_REQ}" != "${STORED_KV_TITLE}" ]; }; then
-    ensure_unique_worker_names
+    ensure_unique_worker_names || return 1
   fi
+  # Names are now proven (stored, adopted, recovered, or verified
+  # free); only now may state remember them.
+  set_state WORKER_NAME "${WORKER_NAME}"
+  set_state KV_TITLE "${KV_TITLE}"
+  [ -z "${SERVER_CODE:-}" ] && set_state SERVER_CODE "$(server_code)"
 
   # KV namespace (create or reuse). Re-deploying must reuse the namespace
   # the worker is already bound to — creating a second namespace with
   # the same title would leave the worker reading the old, now-stale
   # one. So: look up by title FIRST, create only if absent.
-  local resp ns_id old_ns_id
+  local resp ns_id old_ns_id ns_title ns_rc
   old_ns_id="${KV_NAMESPACE_ID:-}"
   if [ -n "${KV_NAMESPACE_ID:-}" ] && kv_reuse_allowed; then
     # Verify the stored id really is the namespace with this title —
     # an earlier buggy deploy could have recorded a mismatched id.
-    if [ "$(stored_ns_title "${KV_NAMESPACE_ID}")" = "${KV_TITLE}" ]; then
+    # Only a proven mismatch/gone falls through; an unreachable API
+    # stops the deploy with the live namespace untouched.
+    ns_title=$(stored_ns_title "${KV_NAMESPACE_ID}"); ns_rc=$?
+    if [ "${ns_rc}" = "2" ]; then
+      echo "could not verify the stored KV namespace (Cloudflare unreachable or refused); refusing to move this Worker to another namespace."
+      return 1
+    fi
+    if [ "${ns_rc}" = "0" ] && [ "${ns_title}" = "${KV_TITLE}" ]; then
       ns_id="${KV_NAMESPACE_ID}"
       echo "reusing KV namespace: ${ns_id}"
     else
@@ -1105,14 +1901,11 @@ deploy_worker() {
     fi
   fi
   if [ -z "${ns_id:-}" ]; then
-    resp=$(cf_api GET "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces?per_page=100")
-    ns_id=$(printf '%s' "${resp}" | KV_TITLE="${KV_TITLE}" python3 -c "
-import sys,json,os
-d=json.load(sys.stdin)
-for n in d.get('result') or []:
-    if n.get('title')==os.environ['KV_TITLE']:
-        print(n.get('id','')); break
-" 2>/dev/null)
+    ns_id=$(kv_namespace_id_by_title "${KV_TITLE}"); ns_rc=$?
+    if [ "${ns_rc}" = "2" ]; then
+      echo "could not list KV namespaces (Cloudflare unreachable or refused); refusing to create a duplicate."
+      return 1
+    fi
     if [ -z "${ns_id}" ]; then
       resp=$(cf_api POST "/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces" "{\"title\":\"${KV_TITLE}\"}")
       ns_id=$(printf '%s' "${resp}" | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('result') or {}).get('id',''))" 2>/dev/null)
@@ -1136,25 +1929,15 @@ for n in d.get('result') or []:
   guard_namespace_owner "${ns_id}" || return 1
 
   # Upload worker (multipart: metadata + module). The SUB_SECRET is sent
-  # as a plain-text variable binding so the worker can require it in
+  # as a secret_text variable binding so the worker can require it in
   # /sub/<secret>/<id> links (see worker.js); it is a URL-path secret,
   # not an API credential, and lives in state.env (mode 600) too.
   local meta="${DIR}/worker-meta.json"
-  if [ -n "${SUB_SECRET:-}" ]; then
-    python3 - "${meta}" "${ns_id}" "${SUB_SECRET}" <<'PYEOF'
-import json, sys
-meta, ns_id, secret = sys.argv[1], sys.argv[2], sys.argv[3]
-doc = {"main_module": "worker.js",
-       "bindings": [{"type": "kv_namespace", "name": "SUB_KV", "namespace_id": ns_id},
-                    {"type": "plain_text", "name": "SUB_SECRET", "text": secret}],
-       "compatibility_date": "2025-01-01"}
-open(meta, "w").write(json.dumps(doc))
-PYEOF
-  else
-    cat > "${meta}" <<EOF
-{"main_module":"worker.js","bindings":[{"type":"kv_namespace","name":"SUB_KV","namespace_id":"${ns_id}"}],"compatibility_date":"2025-01-01"}
-EOF
-  fi
+  # alerts.py reads state/alerts files itself: no secret on argv or stdout.
+  # Without alerts.json this is exactly the old KV (+ optional SUB_SECRET)
+  # metadata; with alerts it adds plain labels and secret_text credentials.
+  python3 "${DIR}/alerts.py" worker-metadata "${meta}" "${ns_id}" "${STATE}" \
+    || { echo "could not build worker metadata"; return 1; }
   resp=$(curl -s --max-time 60 -X PUT "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}" \
     -H "Authorization: Bearer ${CF_API_TOKEN}" \
     -F "metadata=@${meta};type=application/json" \
@@ -1164,6 +1947,7 @@ EOF
   ok=$(printf '%s' "${resp}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('success'))" 2>/dev/null)
   [ "${ok}" = "True" ] || { echo "worker upload failed: ${resp}"; return 1; }
   echo "worker uploaded: ${WORKER_NAME}"
+  configure_alert_cron || return 1
 
   # Enable workers.dev route + get account subdomain (a custom/random
   # one is registered if the account has none — see register_subdomain;
@@ -1210,13 +1994,14 @@ cmd_change_subdomain() {
   # changes the fixed address of EVERY worker on the account at once;
   # each other server must re-run deploy-worker afterwards so its
   # stored worker URL is refreshed. Use it to drop an old shared or
-  # guessable subdomain (e.g. 'suisub') for a custom one.
+  # guessable subdomain for a custom one.
   load_state
   [ -n "${CF_API_TOKEN:-}" ] || { echo "no Cloudflare token in state; run install first"; return 1; }
   [ -n "${CF_ACCOUNT_ID:-}" ] || { echo "no Cloudflare account in state; run install first"; return 1; }
   [ -n "${WORKER_NAME:-}" ] || { echo "no Worker name in state; run install first"; return 1; }
-  local current new_name resp suggestion
-  current=$(current_subdomain)
+  local current new_name resp suggestion rc
+  current=$(current_subdomain); rc=$?
+  [ "${rc}" = "2" ] && { echo "could not check the current workers.dev subdomain; nothing was changed."; return 1; }
   echo "current workers.dev subdomain: ${current:-none}"
   echo "This changes the fixed address of EVERY worker on this Cloudflare account."
   echo "Afterwards, on each OTHER server on this account, re-run: sudo sui-vpn deploy-worker"
@@ -1285,8 +2070,7 @@ panel_port_squatter() {
   # returns 1 when the port is held only by the service (or by nobody).
   # A stray s-ui — a manual start, or an old install's autostart —
   # binds the port first, so the systemd panel crash-loops with
-  # "bind: address already in use" instead of starting (server 2,
-  # 2026-11-25: restart counter past 325 before anyone saw the cause).
+  # "bind: address already in use" instead of starting.
   # Finding it here turns a silent crash-loop into one named line.
   # Needs root to see other processes' pids; without it, nothing is
   # reported and the caller treats the port as clean.
@@ -1320,19 +2104,19 @@ run_checks() {
     echo "PASS panel port ${PANEL_PORT} not held by another process"
   fi
   if systemctl is-active --quiet sui-tunnel; then echo "PASS tunnel service active"; else echo "FAIL tunnel service not active"; fi
-  if systemctl is-active --quiet sui-panel-tunnel; then echo "PASS panel tunnel service active"; else echo "FAIL panel tunnel service not active"; fi
+  if panel_tunnel_disabled; then echo "SKIP panel tunnel service (panel-off)"; elif systemctl is-active --quiet sui-panel-tunnel; then echo "PASS panel tunnel service active"; else echo "FAIL panel tunnel service not active"; fi
   local code
   code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
   if [ "${code}" = "200" ]; then echo "PASS panel login page on secret path (HTTP 200)"; else echo "FAIL panel login page on secret path (HTTP ${code})"; fi
   code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || echo 000)
   if [ "${code}" = "404" ]; then echo "PASS panel root path returns 404 (panel hidden)"; else echo "FAIL panel root path (HTTP ${code}, expected 404)"; fi
   code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${IN_PORT}/" 2>/dev/null || echo 000)
-  if [ "${code}" != "000" ]; then echo "PASS sing-box inbound responds on 127.0.0.1:${IN_PORT} (HTTP ${code})"; else echo "FAIL sing-box inbound not responding on 127.0.0.1:${IN_PORT}"; fi
+  if vpn_healthy_code "${code}"; then echo "PASS sing-box inbound responds on 127.0.0.1:${IN_PORT} (HTTP ${code})"; else echo "FAIL sing-box inbound on 127.0.0.1:${IN_PORT} (HTTP ${code})"; fi
   local u
   u=$(tunnel_url)
   if [ -n "${u}" ]; then echo "PASS tunnel URL: ${u}"; else echo "FAIL tunnel URL not found yet (see: sudo bash install.sh status)"; fi
   u=$(panel_tunnel_url)
-  if [ -n "${u}" ]; then echo "PASS panel URL: ${u}${PANEL_BASE_PATH}"; else echo "FAIL panel tunnel URL not found yet (see: sudo bash install.sh status)"; fi
+  if panel_tunnel_disabled; then echo "SKIP panel tunnel URL (panel-off)"; elif [ -n "${u}" ]; then echo "PASS panel URL: ${u}${PANEL_BASE_PATH}"; else echo "FAIL panel tunnel URL not found yet (see: sudo bash install.sh status)"; fi
   if [ -n "${WORKER_URL:-}" ]; then
     code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${WORKER_URL}/health" 2>/dev/null || echo 000)
     if [ "${code}" = "200" ]; then echo "PASS worker /health OK: ${WORKER_URL}"; else echo "FAIL worker /health (HTTP ${code}): ${WORKER_URL}"; fi
@@ -1350,9 +2134,20 @@ run_checks() {
     code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${sub_url}" 2>/dev/null || echo 000)
     if [ "${code}" = "200" ]; then echo "PASS worker /sub serves this client (HTTP 200)"; else echo "FAIL worker /sub (HTTP ${code}): subscription not served"; fi
   fi
-  u=$(panel_tunnel_url)
+  u=$(tunnel_url)
   if [ -n "${u}" ]; then
-    code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${u}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
+    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${u}/" 2>/dev/null || echo 000)
+    if vpn_healthy_code "${code}"; then
+      echo "PASS VPN inbound via tunnel (HTTP ${code}; 404 is healthy)"
+    else
+      echo "FAIL VPN inbound via tunnel (HTTP ${code})"
+    fi
+  fi
+  u=$(panel_tunnel_url)
+  if panel_tunnel_disabled; then
+    echo "SKIP panel via tunnel (panel-off)"
+  elif [ -n "${u}" ]; then
+    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${u}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
     if [ "${code}" = "200" ]; then echo "PASS panel login page via tunnel (HTTP 200)"; else echo "FAIL panel via tunnel (HTTP ${code})"; fi
   fi
   # Last sync run: when it ran, and whether it failed.
@@ -1376,16 +2171,18 @@ run_checks() {
 
 cmd_install() {
   need_root install
-  if [ -f "${STATE}" ]; then
-    load_state
-    if ! grep -q '^PANEL_PORT=' "${STATE}" 2>/dev/null; then
-      load_db_ports || true
-    fi
-  fi
+  if [ -f "${STATE}" ]; then load_state; fi
+  # Always, not only for an old state file: an existing DB wins over
+  # state and defaults. A deliberately disabled panel tunnel is also
+  # remembered before units are rewritten.
+  load_db_ports || true
+  local panel_was_off=0
+  if [ -f "${PANEL_TUN_UNIT}" ] && panel_tunnel_disabled; then panel_was_off=1; fi
   preflight
   mkdir -p "${DIR}" "${BIN}"
   # A re-install must never be the moment the old DB/state is lost.
-  backup_before_change
+  # No-op when fresh; an existing install whose snapshot fails stops.
+  backup_before_change || die "pre-change backup failed; nothing was changed"
   download_binaries
   gen_state
   # Persist the (possibly re-resolved) ports so re-runs and sui_setup.py
@@ -1395,9 +2192,8 @@ cmd_install() {
   set_state IN_PORT "${IN_PORT}"
   ensure_base_path
   # ship runtime scripts next to state (sync.py / sui_setup.py read state.env beside them)
-  cp "${BUNDLE_DIR}/sync.py" "${BUNDLE_DIR}/sui_setup.py" "${BUNDLE_DIR}/worker.js" "${BUNDLE_DIR}/tar-progress.sh" "${DIR}/" \
+  ship_runtime_scripts \
     || die "bundle scripts not found next to install.sh"
-  chmod 700 "${DIR}/sync.py" "${DIR}/sui_setup.py" "${DIR}/tar-progress.sh"
   install_global_command \
     || echo "warning: could not install the global sui-vpn command (use bash install.sh from this directory)"
   init_panel_db
@@ -1415,12 +2211,27 @@ cmd_install() {
   systemctl restart sui-panel >/dev/null 2>&1 || die "failed to start sui-panel"
   wait_panel || die "panel did not come up on 127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH} (journalctl -u sui-panel)"
   python3 "${DIR}/sui_setup.py" || die "inbound/client setup failed"
-  systemctl enable --now sui-tunnel >/dev/null 2>&1 || die "failed to start sui-tunnel"
+  local old_vpn_url old_panel_url
+  old_vpn_url=$(tunnel_url || true)
+  ensure_tunnel_service sui-tunnel "${IN_PORT}" VPN
   echo "waiting for tunnel URL (up to 45s)..."
-  wait_url || echo "URL not ready yet; check again with: sudo bash install.sh show"
-  systemctl enable --now sui-panel-tunnel >/dev/null 2>&1 || die "failed to start sui-panel-tunnel"
-  echo "waiting for panel tunnel URL (up to 45s)..."
-  wait_panel_url || echo "Panel URL not ready yet; check again with: sudo bash install.sh show"
+  if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
+    wait_url "${old_vpn_url}" || echo "new URL not ready yet; check again with: sudo bash install.sh show"
+  else
+    wait_url || echo "URL not ready yet; check again with: sudo bash install.sh show"
+  fi
+  if [ "${panel_was_off}" = "1" ]; then
+    echo "panel tunnel was off (panel-off); leaving it off"
+  else
+    old_panel_url=$(panel_tunnel_url || true)
+    ensure_tunnel_service sui-panel-tunnel "${PANEL_PORT}" panel
+    echo "waiting for panel tunnel URL (up to 45s)..."
+    if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
+      wait_panel_url "${old_panel_url}" || echo "new panel URL not ready yet; check again with: sudo bash install.sh show"
+    else
+      wait_panel_url || echo "Panel URL not ready yet; check again with: sudo bash install.sh show"
+    fi
+  fi
   if deploy_worker; then
     load_state
   else
@@ -1428,7 +2239,11 @@ cmd_install() {
   fi
   systemctl enable --now sui-sync.timer >/dev/null 2>&1 || true
   systemctl enable --now sui-sync.path >/dev/null 2>&1 || true
+  systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
   python3 "${DIR}/sync.py" || echo "first sync failed (see above); timer will retry every 60s"
+  # run_checks reports a public-tunnel FAIL but install does not die here:
+  # quick-tunnel propagation/provider outages are transient, the install
+  # is already complete and idempotent, and the watchdog owns recovery.
   load_state
   run_checks
   print_save_block
@@ -1513,6 +2328,8 @@ cmd_status() {
   echo "sui-tunnel: $(systemctl is-active sui-tunnel 2>/dev/null || echo unknown)"
   echo "sui-panel-tunnel: $(systemctl is-active sui-panel-tunnel 2>/dev/null || echo unknown)"
   echo "sui-sync.timer: $(systemctl is-active sui-sync.timer 2>/dev/null || echo unknown)"
+  echo "sui-watchdog.timer: $(systemctl is-active sui-watchdog.timer 2>/dev/null || echo unknown)"
+  [ -f "${DIR}/alerts.py" ] && python3 "${DIR}/alerts.py" status || echo "alerts: not configured"
   local u pu
   u=$(tunnel_url)
   pu=$(panel_tunnel_url)
@@ -1535,10 +2352,19 @@ cmd_status() {
 cmd_panel_on() {
   need_root panel-on
   load_state
-  systemctl enable --now sui-panel-tunnel >/dev/null 2>&1 || die "failed to start sui-panel-tunnel"
+  # Reconcile first (DB ports/bindings -> units), then the stale-origin
+  # ensure: a tunnel left running on an old port is restarted, a
+  # stopped one is started, a correct one keeps its hostname.
+  reconcile_existing_install
+  local old_panel_url pu
+  old_panel_url=$(panel_tunnel_url || true)
+  ensure_tunnel_service sui-panel-tunnel "${PANEL_PORT}" panel
   echo "waiting for panel tunnel URL (up to 45s)..."
-  wait_panel_url || true
-  local pu
+  if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
+    wait_panel_url "${old_panel_url}" || true
+  else
+    wait_panel_url || true
+  fi
   pu=$(panel_tunnel_url)
   if [ -n "${pu}" ]; then
     echo "Panel (internet): ${pu}${PANEL_BASE_PATH:-/app/}"
@@ -1549,7 +2375,11 @@ cmd_panel_on() {
 
 cmd_panel_off() {
   need_root panel-off
-  systemctl disable --now sui-panel-tunnel >/dev/null 2>&1 || true
+  systemctl disable --now sui-panel-tunnel >/dev/null 2>&1 \
+    || die "could not disable sui-panel-tunnel; panel internet access may still be ON (journalctl -u sui-panel-tunnel)"
+  if systemctl is-active --quiet sui-panel-tunnel; then
+    die "sui-panel-tunnel is still active; panel internet access is still ON (journalctl -u sui-panel-tunnel)"
+  fi
   echo "panel internet access is OFF (panel still reachable via SSH forward)."
   echo "Turn it back on with: sudo bash install.sh panel-on"
 }
@@ -1577,6 +2407,7 @@ latest_sui_version() {
 cmd_update_sui() {
   need_root update-sui
   load_state
+  reconcile_existing_install
   local old_ver new_ver target backup ans sq
   # A stray process on the panel port would make the panel crash-loop
   # on restart; refuse before downloading anything, with the fix.
@@ -1590,26 +2421,29 @@ cmd_update_sui() {
   if [ -n "${SUI_VERSION:-}" ]; then
     target="${SUI_VERSION}"
     if [ "${old_ver}" = "${target}" ]; then
-      echo "s-ui is already at version ${target} (pinned); nothing to do."
+      echo "s-ui is already at version ${target} (pinned); no binary update."
+      ensure_reconciled_tunnels
       return 0
     fi
   else
     target=$(latest_sui_version)
     if [ -n "${target}" ] && [ "${old_ver}" = "${target}" ]; then
-      echo "s-ui is already the latest version (${target}); nothing to do."
+      echo "s-ui is already the latest version (${target}); no binary update."
+      ensure_reconciled_tunnels
       return 0
     fi
     [ -n "${target}" ] && echo "latest: ${target}"
   fi
   # The DB + state are snapshotted before the binary is touched, so a
   # bad new version can never take the clients and secrets with it.
-  backup_before_change
+  backup_before_change || die "pre-change backup failed; update aborted, current binary untouched"
   echo "fetching s-ui ${target:+${target} }from GitHub..."
   download_sui || die "update failed; current binary untouched"
   new_ver=$(sui_version_of "$("${BIN}/sui.new" -v 2>/dev/null | head -1)")
   if [ -n "${new_ver}" ] && [ "${new_ver}" = "${old_ver}" ]; then
     rm -f "${BIN}/sui.new"
-    echo "downloaded s-ui ${new_ver} is the same as installed; nothing to do."
+    echo "downloaded s-ui ${new_ver} is the same as installed; no binary update."
+    ensure_reconciled_tunnels
     return 0
   fi
   # A major-version jump (1.x -> 2.x) can reset the panel database in
@@ -1625,11 +2459,25 @@ cmd_update_sui() {
   fi
   backup="${BIN}/sui.bak-$(date +%Y%m%d-%H%M)"
   if [ -x "${BIN}/sui" ]; then
-    cp "${BIN}/sui" "${backup}" && echo "backup of old binary: ${backup}"
+    cp "${BIN}/sui" "${backup}" \
+      || die "could not back up the current s-ui binary; update aborted, current binary untouched"
+    echo "backup of old binary: ${backup}"
   fi
   mv "${BIN}/sui.new" "${BIN}/sui"
   echo "new: $("${BIN}/sui" -v 2>/dev/null | head -1)"
-  systemctl restart sui-panel >/dev/null 2>&1 || die "failed to restart sui-panel"
+  # Health-check the panel itself, not just systemd: a binary that runs
+  # -v but never serves (bad migration, changed path) is rolled back to
+  # the backup binary instead of leaving a dead panel behind.
+  if ! systemctl restart sui-panel >/dev/null 2>&1 || ! wait_panel; then
+    echo "ERROR: panel did not come up on the new s-ui; rolling back" >&2
+    if [ -x "${backup}" ]; then
+      cp "${backup}" "${BIN}/sui" && chmod +x "${BIN}/sui"
+      systemctl restart sui-panel >/dev/null 2>&1 || true
+      die "rolled back to the previous s-ui (${backup}); DB/state snapshot is in ${DIR}/backups/ if the new version touched the DB. Check: sudo bash install.sh status"
+    fi
+    die "panel did not come up and no backup binary exists; DB/state snapshot is in ${DIR}/backups/"
+  fi
+  ensure_reconciled_tunnels
   echo "panel restarted on the new s-ui. If anything misbehaves, restore the backup:"
   echo "  sudo cp ${backup} ${BIN}/sui && sudo systemctl restart sui-panel"
   echo "or pin a known version and re-run: SUI_VERSION=1.6.8 sudo bash install.sh update-sui"
@@ -1639,6 +2487,10 @@ cmd_update_sui() {
 cmd_deploy_worker() {
   need_root deploy-worker
   load_state
+  # Ship the current runtime scripts first, so a redeploy after a repo
+  # update uploads the new worker.js (and sync/alerts match it), not
+  # whatever was left in the install dir.
+  ship_runtime_scripts || die "bundle scripts not found next to install.sh"
   deploy_worker || die "worker deploy failed"
   load_state
   echo "worker redeployed: ${WORKER_URL:-}"
@@ -1649,6 +2501,39 @@ cmd_sync_now() {
   need_root sync-now
   load_state
   python3 "${DIR}/sync.py" "$@"
+}
+
+cmd_alerts_setup() {
+  need_root alerts-setup
+  load_state
+  ship_runtime_scripts || die "bundle scripts not found next to install.sh"
+  python3 "${DIR}/alerts.py" setup || return 1
+  deploy_worker || die "worker deploy failed; server alerts are saved, external monitor is not active yet"
+  python3 "${DIR}/sync.py" --force || echo "sync failed; the sync timer will retry"
+  echo "run a test next: sudo filtersui alerts-test"
+}
+
+cmd_alerts_test() {
+  need_root alerts-test
+  load_state
+  python3 "${DIR}/alerts.py" test
+}
+
+cmd_alerts_status() {
+  need_root alerts-status
+  load_state
+  python3 "${DIR}/alerts.py" status
+}
+
+cmd_alerts_off() {
+  need_root alerts-off
+  load_state
+  python3 "${DIR}/alerts.py" off
+  # Redeploy removes alert bindings and the cron trigger when Cloudflare
+  # is configured; server alerts are already off either way.
+  if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
+    deploy_worker || echo "warning: server alerts off, but Worker cron removal failed; re-run deploy-worker"
+  fi
 }
 
 # tar_bar_args TOTAL — set the global array TAR_BAR to the GNU tar
@@ -1719,6 +2604,94 @@ backup_date() {
   date -d "@$(stat -c %Y "$1" 2>/dev/null || echo 0)" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "unknown"
 }
 
+backup_layout() {
+  # backup_layout FILE — print "manual" or "auto", or fail. Two real
+  # layouts exist: a manual backup is the whole tree (sui-vpn/...),
+  # an auto pre-change snapshot is tar -C DIR (state.env, db/... with
+  # no prefix) — restore used to list the auto ones and then reject
+  # them. Every member is checked BEFORE extraction: no absolute or
+  # .. paths, no symlink/hardlink/device/fifo members, nothing outside
+  # sui-vpn/ in a manual backup, no mixed layouts.
+  python3 - "$1" <<'PYEOF'
+import sys, tarfile
+try:
+    members = tarfile.open(sys.argv[1], "r:gz").getmembers()
+except Exception:
+    print("not a readable .tar.gz backup", file=sys.stderr); raise SystemExit(1)
+names = []
+for m in members:
+    name = m.name
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        continue
+    if m.name.startswith("/") or name.startswith("/"):
+        print(f"unsafe backup member (absolute): {m.name!r}", file=sys.stderr); raise SystemExit(1)
+    if not (m.isfile() or m.isdir()):
+        print(f"unsafe backup member (link/device): {m.name!r}", file=sys.stderr); raise SystemExit(1)
+    if any(part in ("", "..") for part in name.rstrip("/").split("/")):
+        print(f"unsafe backup member (path): {m.name!r}", file=sys.stderr); raise SystemExit(1)
+    names.append(name.rstrip("/"))
+manual, auto = "sui-vpn/state.env" in names, "state.env" in names
+if manual == auto:
+    print("no state.env in exactly one known layout", file=sys.stderr); raise SystemExit(1)
+if manual and any(n != "sui-vpn" and not n.startswith("sui-vpn/") for n in names):
+    print("backup member outside sui-vpn/", file=sys.stderr); raise SystemExit(1)
+if auto and any(n == "sui-vpn" or n.startswith("sui-vpn/") for n in names):
+    print("mixed backup layouts", file=sys.stderr); raise SystemExit(1)
+print("manual" if manual else "auto")
+PYEOF
+}
+
+validate_backup_db() {
+  # Prove a backup DB readable and its stored ports parseable before the
+  # current install is stopped or replaced. A backup without a DB is
+  # accepted only with no existing panel; a corrupt DB stops here.
+  # $2 is the layout from backup_layout (detected here when omitted).
+  local file="$1" layout="${2:-}" member tmp status
+  [ -n "${layout}" ] || layout=$(backup_layout "${file}") || die "not a safe sui-vpn backup; current install untouched"
+  if [ "${layout}" = "manual" ]; then member="sui-vpn/db/s-ui.db"; else member="db/s-ui.db"; fi
+  tmp=$(mktemp -d) || die "could not create a temporary directory"
+  python3 - "${file}" "${member}" "${tmp}/s-ui.db" <<'PYEOF'
+import sys, tarfile
+tf = tarfile.open(sys.argv[1], "r:gz")
+for m in tf.getmembers():
+    name = m.name
+    while name.startswith("./"):
+        name = name[2:]
+    if name.rstrip("/") == sys.argv[2] and m.isfile():
+        data = tf.extractfile(m).read()
+        with open(sys.argv[3], "wb") as f:
+            f.write(data)
+        raise SystemExit(0)
+raise SystemExit(2)
+PYEOF
+  status=$?
+  if [ "${status}" = "2" ]; then
+    rm -rf "${tmp}"
+    # State without its DB over a live panel would mix one install's
+    # secret/names with another's clients and subURI. A fresh server
+    # may still restore state alone; an existing DB requires its pair.
+    if [ -f "${DIR}/db/s-ui.db" ]; then
+      die "backup has no s-ui database, but this server has an existing panel; refusing to mix restored state with the current clients (current install untouched)"
+    fi
+    return 0
+  fi
+  if [ "${status}" != "0" ]; then
+    rm -rf "${tmp}"
+    die "backup database could not be extracted; current install untouched"
+  fi
+  (
+    die() { echo "ERROR: $*" >&2; exit 3; }
+    DBFILE="${tmp}/s-ui.db"
+    DB_PORTS_VALIDATE_ONLY=1
+    load_db_ports >/dev/null
+  )
+  status=$?
+  rm -rf "${tmp}"
+  [ "${status}" = "0" ] || die "backup database is corrupt or its ports are unparseable; current install untouched"
+}
+
 cmd_restore() {
   need_root restore
   local file="${1:-}"
@@ -1750,38 +2723,52 @@ cmd_restore() {
     fi
   fi
   [ -f "${file}" ] || die "backup file not found: ${file}"
-  tar tzf "${file}" 2>/dev/null | grep -qx "sui-vpn/state.env" \
-    || die "not a sui-vpn backup (no sui-vpn/state.env inside)"
+  file=$(readlink -f "${file}" 2>/dev/null || echo "${file}")
+  local layout dest stopped=0
+  layout=$(backup_layout "${file}") \
+    || die "not a safe sui-vpn backup (see above); current install untouched"
+  validate_backup_db "${file}" "${layout}"
+  # Manual = whole tree over the home dir; auto = state/DB snapshot
+  # over the install dir, keeping the binaries and scripts already here.
+  if [ "${layout}" = "manual" ]; then dest="${TARGET_HOME}"; else dest="${DIR}"; fi
   if [ -d "${DIR}" ]; then
-    echo "current ${DIR} will be replaced by the backup."
+    echo "the ${layout} backup will be restored over current ${DIR}."
     read -r -p "Continue? [y/N] " ans
     case "${ans}" in y|Y) : ;; *) echo "aborted"; return 0 ;; esac
-    systemctl stop sui-panel sui-tunnel sui-panel-tunnel sui-sync.timer sui-sync.path 2>/dev/null || true
+    systemctl stop sui-panel sui-tunnel sui-panel-tunnel sui-sync.timer sui-sync.path sui-watchdog.timer 2>/dev/null || true
+    stopped=1
+    # Snapshot what is here now (stopped, so the DB copy is consistent)
+    # before overwriting it; no snapshot, no restore.
+    if ! backup_before_change "${file}"; then
+      systemctl restart sui-panel sui-tunnel 2>/dev/null || true
+      die "pre-restore snapshot failed; restore aborted, services restarted"
+    fi
   fi
-  local total
-  total=$(gzip -dc "${file}" 2>/dev/null | wc -c)
-  if [ -z "${total}" ] || [ "${total}" = "0" ]; then
-    total=$(stat -c %s "${file}" 2>/dev/null || echo 0)
-  fi
-  tar_bar_args "${total}" "restore"
-  if [ "${#TAR_BAR[@]}" -gt 0 ]; then
-    # -xzf (not xzf): with long options before it, tar only accepts
-    # the dashed form as the operation.
-    TOTAL_BYTES="${total}" PROGRESS_LABEL="restore" tar "${TAR_BAR[@]}" -xzf "${file}" -C "${TARGET_HOME}" \
-      || die "restore failed while extracting"
-    echo ""
-  else
-    tar xzf "${file}" -C "${TARGET_HOME}" \
-      || die "restore failed while extracting"
+  mkdir -p "${dest}"
+  # No progress bar here on purpose: it would execute tar-progress.sh
+  # from the very tree being overwritten. Members were vetted by
+  # backup_layout; --no-same-owner/permissions keeps a foreign backup
+  # from planting owners, setuid bits or world-readable secrets.
+  if ! tar --no-same-owner --no-same-permissions -xzf "${file}" -C "${dest}"; then
+    if [ "${stopped}" = "1" ]; then
+      systemctl restart sui-panel sui-tunnel 2>/dev/null || true
+      systemctl enable --now sui-sync.timer sui-sync.path sui-watchdog.timer >/dev/null 2>&1 || true
+    fi
+    die "restore failed while extracting; services restarted, pre-restore snapshot is in ${DIR}/backups/"
   fi
   chmod 600 "${STATE}" 2>/dev/null || true
+  [ -f "${DIR}/alerts.json" ] && chmod 600 "${DIR}/alerts.json"
   # systemd units live outside the backup; on a fresh server run install
   # first (it keeps the restored state instead of generating a new one).
   if [ -f "${PANEL_UNIT}" ]; then
+    load_state
+    reconcile_existing_install
     systemctl daemon-reload
-    systemctl restart sui-panel sui-tunnel sui-panel-tunnel 2>/dev/null || true
+    systemctl restart sui-panel sui-tunnel 2>/dev/null || true
+    panel_tunnel_disabled || systemctl restart sui-panel-tunnel 2>/dev/null || true
     systemctl enable --now sui-sync.timer >/dev/null 2>&1 || true
     systemctl enable --now sui-sync.path >/dev/null 2>&1 || true
+    systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
     python3 "${DIR}/sync.py" || echo "sync will retry every 60s"
     echo "restored ${DIR} from ${file}; services restarted."
     echo "check: sudo bash install.sh status"
@@ -1798,13 +2785,19 @@ cmd_uninstall() {
   echo "The Cloudflare Worker + KV namespace are NOT deleted."
   read -r -p "Uninstall? [y/N] " ans
   case "${ans}" in y|Y) : ;; *) echo "aborted"; return 0 ;; esac
+  if [ -f "${STATE}" ]; then . "${STATE}" 2>/dev/null || true; fi
+  if [ -f "${DIR}/alerts.json" ] && [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ] && [ -n "${WORKER_NAME:-}" ]; then
+    export CF_API_TOKEN
+    cf_api PUT "/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}/schedules" '[]' >/dev/null 2>&1 || true
+  fi
   remove_global_command
+  systemctl disable --now sui-watchdog.timer >/dev/null 2>&1 || true
   systemctl disable --now sui-sync.path >/dev/null 2>&1 || true
   systemctl disable --now sui-sync.timer >/dev/null 2>&1 || true
   systemctl disable --now sui-panel-tunnel >/dev/null 2>&1 || true
   systemctl disable --now sui-tunnel >/dev/null 2>&1 || true
   systemctl disable --now sui-panel >/dev/null 2>&1 || true
-  rm -f "${PANEL_UNIT}" "${TUN_UNIT}" "${PANEL_TUN_UNIT}" "${SYNC_UNIT}" "${TIMER_UNIT}" "${PATH_UNIT}"
+  rm -f "${PANEL_UNIT}" "${TUN_UNIT}" "${PANEL_TUN_UNIT}" "${SYNC_UNIT}" "${TIMER_UNIT}" "${PATH_UNIT}" "${WATCHDOG_UNIT}" "${WATCHDOG_TIMER_UNIT}"
   systemctl daemon-reload
   rm -f "${PTLOG}"
   rm -rf "${DIR}"
@@ -1888,6 +2881,10 @@ cmd_menu() {
     echo "11) restore           Restore from a backup"
     echo "12) uninstall         Remove the install (asks first)"
     echo "13) version           Show versions (filtersui, s-ui, cloudflared)"
+    echo "14) alerts-setup      Telegram alerts (hidden prompts)"
+    echo "15) alerts-test       Send alert tests"
+    echo "16) alerts-status     Alert configuration status"
+    echo "17) alerts-off        Turn alerts off"
     echo " 0) exit"
     printf 'choice: '
     read -r choice || { echo ""; return 0; }
@@ -1906,8 +2903,12 @@ cmd_menu() {
       11|restore) cmd_restore ;;
       12|uninstall) cmd_uninstall ;;
       13|version) cmd_version ;;
+      14|alerts-setup) cmd_alerts_setup ;;
+      15|alerts-test) cmd_alerts_test ;;
+      16|alerts-status) cmd_alerts_status ;;
+      17|alerts-off) cmd_alerts_off ;;
       help) cmd_help ;;
-      *) echo "invalid choice: '${choice}' — pick a number 0-13." ;;
+      *) echo "invalid choice: '${choice}' — pick a number 0-17." ;;
     esac
   done
 }
@@ -1933,6 +2934,10 @@ usage: bash install.sh <command>
   restore [file] restore ~/sui-vpn from a backup (lists on-server backups when no file is given)
   uninstall      remove the install (Worker + KV stay in Cloudflare)
   version        show versions (filtersui, s-ui, cloudflared)
+  alerts-setup   optional Telegram alerts (hidden prompts)
+  alerts-test    send alert tests
+  alerts-status  alert configuration status (no secrets)
+  alerts-off     turn alerts and the external cron off
   help           show this list
 EOF
 }
@@ -1952,6 +2957,10 @@ case "${1:-menu}" in
   11|restore) shift; cmd_restore "$@" ;;
   12|uninstall) cmd_uninstall ;;
   13|version) cmd_version ;;
+  14|alerts-setup) cmd_alerts_setup ;;
+  15|alerts-test) cmd_alerts_test ;;
+  16|alerts-status) cmd_alerts_status ;;
+  17|alerts-off) cmd_alerts_off ;;
   help) cmd_help ;;
   *) cmd_help >&2; exit 1 ;;
 esac

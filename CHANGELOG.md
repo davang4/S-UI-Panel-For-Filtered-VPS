@@ -3,23 +3,72 @@
 All notable changes to this project, in reverse chronological order.
 Dates are in Asia/Tehran time.
 
+## 2026-12-12
+
+- **s-ui BLOB JSON is read correctly.** A live s-ui stores
+  `clients.config` (and inbound options) as SQLite BLOBs, so a
+  TEXT-only reader saw zero clients and subscriptions 404'd. Sync,
+  setup, and the installer's DB reads now accept TEXT or strict-UTF-8
+  BLOB JSON; invalid bytes stay invalid. An existing expected client
+  with no readable VLESS UUID now fails loudly instead of being
+  reported as a working setup. Because a live s-ui omits `config` from
+  `GET /clients` entirely, setup verifies that exact client read-only
+  in SQLite (missing, duplicate, unreadable, or mismatched rows stop
+  with nothing changed; a present API mismatch is never overridden),
+  and checks the DB before creating a client whose UUID a config-less
+  differently named client may already hold.
+- **Optional Telegram alerts (filtersui 1.3.0).** A two-minute
+  external Worker cron checks dedicated VPN/panel health keys and alerts
+  after two consecutive failures, even if the VPS is dead; steady healthy runs
+  write no KV after hosts are first seen. The server watchdog reports local panel/inbound, outbound
+  network, sync and tunnel-recovery transitions without extra healthy-run
+  requests. One down alert, a six-hour reminder and one recovery alert;
+  messages contain no hostname, link, secret path, UUID or IP. Setup uses
+  hidden bot-token prompt, chat ID, and mode-600 config. Telegram is the
+  only channel; delivery failure retries next tick, then with bounded
+  backoff, and recovery is not lost. No-alert installs are unchanged.
+
+- **Existing-install port reconciliation + tunnel watchdog (filtersui
+  1.2.0).** On a re-install, restore, or `update-sui`, an existing s-ui
+  DB is now the source of truth for panel, subscription, and inbound
+  ports, using the real schema (`inbounds.tag` plus
+  `options.listen_port`). State and systemd units are rewritten from
+  that truth, a running cloudflared on a proven stale origin is
+  restarted by itself, and an unparseable existing inbound stops with a
+  clear error instead of silently using a default. A low-priority
+  watchdog timer checks both tunnels every two minutes: four bounded
+  sequential GETs on a healthy run, no sync or KV write, and a restart
+  only after three public failures with a healthy local origin and
+  outbound Cloudflare connectivity back. It never touches the panel or
+  core and respects `panel-off`. `status` now also proves the VPN
+  inbound through its public tunnel (only 400/404/405 prove the
+  origin; every 5xx fails). The local panel check is the light root
+  404, tunnel URLs are cached in mode-600 state against log spam,
+  already-latest updates still fix a proven stale tunnel, restarted
+  tunnels must produce a changed hostname, and restore validates a
+  backup DB before stopping the current install.
+- **Panel rule-sets cannot replace the built-in Iran bypass.** The
+  Worker keeps its own `site-ir` / `geoip-ir`, serves the known panel
+  `category-ir` geosite itself with fresh/stale cache, and leaves no
+  fragile third-party CDN URL in the generated sing-box profile.
+
 ## 2026-11-26
 
 - **Port-squatter guard (filtersui 1.1.0).** A stray s-ui process
   holding the panel port used to make `sui-panel` crash-loop silently
-  (server 2, 2026-11-25: restart counter past 325, secret-path login
+  (secret-path login
   served by the stray instance instead of the real panel). Now
   `status` names the squatter (`FAIL panel port 2095 held by another
-  process: 821 (sui)`), and `install` / `update-sui` refuse to
+  process: 4242 (sui)`), and `install` / `update-sui` refuse to
   restart the panel while one holds the port, telling you the exact
   fix (`sudo fuser -k 2095/tcp`, then re-run). Nothing is killed
   automatically — killing is always the operator's call.
 - **Client names with a space (or any special character) sync now.**
   The sync PUT the KV key `sub:<name>` into the request URL raw, so
-  a name like "Heydari colocrossing" made the request itself invalid
+  a name like "Example Client" made the request itself invalid
   ("URL can't contain control characters") and aborted the whole sync
   — the new client never reached KV and its subscription did not work.
-  The key is now percent-encoded in the URL (`sub:Heydari%20…`); the
+  The key is now percent-encoded in the URL (`sub:Example%20…`); the
   key stored in KV keeps the original name, so the Worker's lookup is
   unchanged. Also, one client's PUT failing no longer blocks the rest:
   the others still sync, the run still reports failure, and the old
@@ -35,7 +84,7 @@ Dates are in Asia/Tehran time.
   depends on GitHub being reachable at that moment or on the tunnel
   being up. Before this, the phone downloaded the file from GitHub
   through the VPN, so a server reboot or a GitHub 502 made sing-box
-  refuse to start at all (seen 2026-11-25 after rebooting server 2).
+  refuse to start at all.
 
 - **filtersui version + banner + `version` command.** The installer
   has its own version now (`FILTERSUI_VERSION="1.0.0"`, semver: PATCH
@@ -200,7 +249,7 @@ Dates are in Asia/Tehran time.
 - **Fresh installs now auto-pick a free Worker/KV name.** A new server
   never silently reuses another server's Worker + KV: the installer
   checks whether the name is taken and takes the next free one
-  (`sui-sub-2`, `sui-sub-3`, …), telling you which one it picked. An
+  (`example-2`, `example-3`, …), telling you which one it picked. An
   explicitly requested name that is taken gets announced, with the
   next free one suggested (press Enter to take it when interactive)
   or picked automatically (non-interactive). One API token can now
@@ -222,8 +271,8 @@ Dates are in Asia/Tehran time.
   the KV.** `resolve_worker_names` read the "stored" title from the
   shell variables, where the env value given on the command line was
   already sitting — so it looked stored, the old shared namespace was
-  reused, and only the Worker got the new name (worker `sui-sub-2`
-  existed, no `sui-sub-2` namespace did). Stored names are now read
+  reused, and only the Worker got the new name (the new worker
+  existed, no matching namespace did). Stored names are now read
   from the state file. Regression test covers the exact case.
 - **Fix: sync after a namespace move wrote nothing.** The sync digest
   does not cover the namespace, so after a move it reported
