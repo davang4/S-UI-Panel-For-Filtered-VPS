@@ -5,6 +5,30 @@ Dates are in Asia/Tehran time.
 
 ## 2026-12-12
 
+- **Leak reduction + always-check-updates (filtersui 1.4.0).** The
+  sing-box profile now sniffs before hijacking DNS (by protocol or
+  port 53 — plaintext DNS to a hard-coded Iranian resolver could
+  previously go direct), defaults DNS to the proxied DoH resolver with
+  local DNS only for bypassed Iranian names, is explicitly IPv4-only
+  (the installer never proves VPS IPv6 egress), and proxies
+  UDP/QUIC/STUN instead of blocking them. Panel routing can no longer
+  leak globally: a direct `final`, catch-all/network-only/inverted
+  direct rules, `bypass`/`resolve` actions and DNS that is not
+  provably proxied are refused, while explicit named rules still
+  apply and the bootstrap resolver is never the proxied one.
+  `docs/LEAKS_AND_UPDATES.md` maps each browser-checker signal
+  honestly: VPS reputation/ASN/datacenter and browser timezone/
+  language are not configuration-fixable, and base64 links carry no
+  DNS or routing. Every maintenance change (`install`/re-runs,
+  `update-sui`, `deploy-worker`, `change-subdomain`, `restore`,
+  `panel-on`, alerts setup/off, manual `sync-now`) now checks s-ui and
+  cloudflared in code and updates them when safe: already-latest is a
+  no-op, a failed check keeps the working install, confirmation only
+  for a major s-ui jump, cloudflared only with a verified SHA-256
+  (the old optional sidecar check is gone), backups and health-check
+  rollback for both, and no update changes the subscription secret,
+  Worker, KV namespace, users or address. Worker
+  `compatibility_date` reviewed and deliberately kept.
 - **s-ui BLOB JSON is read correctly.** A live s-ui stores
   `clients.config` (and inbound options) as SQLite BLOBs, so a
   TEXT-only reader saw zero clients and subscriptions 404'd. Sync,

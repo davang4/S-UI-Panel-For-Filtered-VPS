@@ -121,7 +121,7 @@ type the command name — and the menu comes back after each action
 until you pick 0. A number also works as a direct argument
 (`sudo filtersui 3` runs `status`), and the direct commands work too.
 The menu is in English, and `filtersui` has its own version
-(`FILTERSUI_VERSION`, currently 1.3.0) — `sudo filtersui version`
+(`FILTERSUI_VERSION`, currently 1.4.0) — `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions:
 
 ```bash
@@ -382,7 +382,7 @@ sudo sui-vpn sync-now --force
 "worker URL" line; the deploy fails loudly if the token, account, or
 KV step breaks.)
 
-## Panel routing — every setting applies to the whole config
+## Panel routing — panel settings apply, with leak guardrails
 
 Any routing rule you set in the panel reaches the clients: the sync
 reads **all three places** s-ui keeps routing — the Subscription JSON
@@ -415,11 +415,14 @@ never silently undo it. The one exception: an explicit rule *you*
 write in the panel that routes Iran to `proxy` will not take effect —
 the bypass is always evaluated first. That is deliberate, not a bug.
 
-Two guardrails: a panel rule naming an outbound the profile does not
-have (a server-side tag from the core config, a typo) is dropped by
-the Worker instead of breaking the profile for every client; and a
-panel rule referencing a rule-set that is not defined anywhere is
-likewise dropped.
+Guardrails: a panel rule naming an outbound the profile does not
+have (a server-side tag from the core config, a typo), or a rule-set
+that is not defined anywhere, is dropped instead of breaking the
+profile for every client; and a *global* leak never applies — a
+direct `final`, catch-all or network-only direct rules, and DNS that
+is not provably proxied are refused (see Leaks and updates below).
+Explicit rules for named destinations, like the examples above,
+still apply exactly as written.
 
 This list is Iran-specific. If you need a different country's split,
 edit the `domain_suffix` list in `worker.js` (`site-ir` rule-set) and
@@ -441,12 +444,44 @@ configure the split inside the app itself (Hiddify → Settings →
 Routing / GeoIP rules). Only the sing-box JSON profile (the official
 sing-box app) carries panel routing.
 
+
+## Leaks and updates
+
+The sing-box profile sniffs first, hijacks plaintext DNS by protocol or
+port 53, resolves foreign names by DoH through the proxy (local DNS
+only for bypassed Iranian names), is IPv4-only on purpose, and proxies
+UDP/QUIC/STUN instead of blocking them. Panel routing cannot leak
+globally anymore: a direct `final`, catch-all or network-only direct
+rules, and DNS that is not provably proxied are refused, while explicit
+rules for named destinations still apply. No configuration can change
+the VPS address's reputation, ASN, datacenter flag, or the browser's
+timezone and language — [docs/LEAKS_AND_UPDATES.md](docs/LEAKS_AND_UPDATES.md)
+states each signal honestly, including the in-app settings base64
+clients (v2rayNG/Hiddify) need because a link carries no DNS or routing.
+
+**Update policy, in the code:** every maintenance change — `install`
+and re-runs, `update-sui`, `deploy-worker`, `change-subdomain`,
+`restore`, `panel-on`, `alerts-setup`, `alerts-off`, manual `sync-now`
+— checks s-ui and cloudflared and updates them when it is safe.
+Already-latest downloads nothing and restarts nothing for the update itself; a failed check warns
+and keeps the working install; confirmation is asked only for a major
+s-ui jump; cloudflared is accepted only with a verified SHA-256;
+both keep backups and roll back on a failed health check; and no
+update ever changes the subscription secret, Worker, KV namespace,
+users or subscription address. Read-only commands, the sync timer,
+`panel-off` and `uninstall` never upgrade anything. The Worker
+`compatibility_date` stays `2025-01-01` deliberately (reviewed
+2026-12-12; newer dates only switch on runtime features this code
+does not use).
+
 ## Supported versions
 
 - **s-ui:** the installer fetches the newest GitHub release by
   default; pin one with `SUI_VERSION=1.6.8` (the version this repo was
   first built against).
-- **cloudflared:** pinned to 2026.11.2 with a sha256 check.
+- **cloudflared:** the newest GitHub release, accepted only with a
+  verified SHA-256 (`CFD_VERSION=x.y.z` pins it; 2026.11.2 is the
+  verified fallback tag for a fresh install).
 - **sing-box core:** whatever the installed s-ui bundles (the Worker
   profile targets the current sing-box JSON format).
 - **Cloudflare free tier:** 100k Worker requests/day, 100k KV

@@ -190,6 +190,9 @@ def worker_metadata(meta_path, namespace_id, state_path, config_path=CONFIG):
                      for k, v in plain.items() if v]
         bindings += [{"type": "secret_text", "name": k, "text": v}
                      for k, v in secret.items() if v]
+    # Reviewed 2026-12-12: the Worker uses only standard runtime APIs,
+    # so a newer date would only switch on Node.js compatibility and
+    # the new module registry for no benefit (docs/LEAKS_AND_UPDATES.md).
     doc = {"main_module": "worker.js", "bindings": bindings,
            "compatibility_date": "2025-01-01"}
     _atomic_write_json(meta_path, doc)

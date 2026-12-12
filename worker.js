@@ -119,6 +119,251 @@ function panelRuleRefsValid(value, defined, name) {
   return true;
 }
 
+
+// --- Leak guards (docs/LEAKS_AND_UPDATES.md) ---------------------------
+// Explicit panel rules for named destinations still apply, direct ones
+// included. What a panel template may no longer do is leak globally:
+// a direct final, a catch-all / network-only / inverted / /0 direct
+// rule, a kernel bypass, a local resolve action, or DNS that is not
+// provably proxied. A stock server-side template line must not turn a
+// VPN profile into a direct profile with a VPN icon.
+const DESTINATION_KEYS = [
+  "domain", "domain_suffix", "domain_keyword", "rule_set",
+  "process_name", "process_path", "package_name",
+];
+
+function hasValues(value) {
+  return Array.isArray(value) ? value.length > 0
+    : typeof value === "string" ? !!value : value !== undefined && value !== null;
+}
+
+function valuesOf(rule, key) {
+  return !hasValues(rule[key]) ? [] : Array.isArray(rule[key]) ? rule[key] : [rule[key]];
+}
+
+// A /0 is only the bluntest catch-all: 0.0.0.0/1 + 128.0.0.0/1 is the
+// whole IPv4 internet too, and ".com" is most of the web by name.
+function narrowCidr(value) {
+  if (typeof value !== "string") return false;
+  const m = value.match(/^([^/]+)(?:\/(\d+))?$/);
+  if (!m) return false;
+  if (m[2] === undefined) return true; // one address
+  const bits = Number(m[2]);
+  return m[1].includes(":") ? bits >= 16 && bits <= 128 : bits >= 8 && bits <= 32;
+}
+
+function narrowSuffix(value) {
+  if (typeof value !== "string") return false;
+  const v = value.toLowerCase().replace(/^\./, "");
+  return v === "ir" || v === "local"
+    || (v.includes(".") && v.split(".").every(Boolean));
+}
+
+function destinationConstrained(rule, directSafeSets = new Set()) {
+  if (!isPlainObject(rule) || rule.invert === true) return false;
+  if (rule.type === "logical") {
+    if (!Array.isArray(rule.rules) || !rule.rules.length) return false;
+    // AND needs one real constraint; OR is only as narrow as its
+    // widest branch, so every branch must be constrained.
+    return rule.mode === "or"
+      ? rule.rules.every((r) => destinationConstrained(r, directSafeSets))
+      : rule.mode === "and"
+        && rule.rules.some((r) => destinationConstrained(r, directSafeSets));
+  }
+  // Regexes cannot be proved narrow ("." and "x|.*" are catch-alls),
+  // and geosite/geoip fields no longer exist in current sing-box.
+  if (["domain_regex", "package_name_regex", "geosite", "geoip"]
+      .some((k) => hasValues(rule[k]))) return false;
+  if (!valuesOf(rule, "ip_cidr").every(narrowCidr)) return false;
+  if (!valuesOf(rule, "domain_suffix").every(narrowSuffix)) return false;
+  if (!valuesOf(rule, "domain_keyword")
+      .every((v) => typeof v === "string" && v.length >= 4)) return false;
+  if (!valuesOf(rule, "rule_set").every((t) => directSafeSets.has(t))) return false;
+  return DESTINATION_KEYS.some((k) => hasValues(rule[k]))
+    || rule.ip_is_private === true || hasValues(rule.ip_cidr);
+}
+
+// Rule-sets a direct/reject rule may name. Built-ins cannot be replaced;
+// a remote set is the operator's explicit list (the Worker cannot fetch
+// and inspect it per profile); an inline set is right here, so a
+// catch-all hiding in one is refused; a local file on the phone is
+// unknowable. Sets not in this list may still route to the proxy.
+function directSafeRuleSets(ruleSets) {
+  const safe = new Set();
+  for (const rs of ruleSets || []) {
+    if (!isPlainObject(rs)) continue;
+    if (rs.tag === "site-ir" || rs.tag === "geoip-ir" || rs.type === "remote"
+        || (rs.type === "inline" && Array.isArray(rs.rules) && rs.rules.length
+            && rs.rules.every((r) => destinationConstrained(r)))) safe.add(rs.tag);
+  }
+  return safe;
+}
+
+function panelRuleLeakSafe(rule, directSafeSets, nested = false) {
+  if (!isPlainObject(rule)) return false;
+  if (![undefined, "default", "logical"].includes(rule.type)) return false;
+  if (hasValues(rule.geosite) || hasValues(rule.geoip)) return false;
+  if (rule.type === "logical") {
+    if (!["and", "or"].includes(rule.mode) || !Array.isArray(rule.rules)
+        || !rule.rules.length
+        || !rule.rules.every((r) => panelRuleLeakSafe(r, directSafeSets, true))) return false;
+  } else if (rule.rules !== undefined) return false;
+  if (nested) return rule.action === undefined && rule.outbound === undefined;
+  // Whitelist, not a denylist: bypass (kernel), resolve (local lookup),
+  // route-options (destination override), a redundant panel hijack-dns
+  // and anything unknown are all refused. The built-in sniff/hijack
+  // already ran. A reject must name a destination too, so a stock
+  // template cannot block all UDP/QUIC/STUN and break calls.
+  if (rule.action === "sniff") {
+    return rule.outbound === undefined && rule.override_destination !== true;
+  }
+  if (rule.action === "reject") {
+    return rule.outbound === undefined
+      && destinationConstrained(rule, directSafeSets);
+  }
+  if (rule.action !== undefined && rule.action !== "route") return false;
+  if (typeof rule.outbound !== "string" || !rule.outbound) return false;
+  return rule.outbound !== "direct"
+    || destinationConstrained(rule, directSafeSets);
+}
+
+// A local-resolver DNS rule is allowed only for Iranian names: the
+// built-in/panel Iran sets, or .ir domains themselves.
+function iranConstrained(rule, iranSets = new Set(["site-ir"])) {
+  if (!isPlainObject(rule) || rule.invert === true) return false;
+  if (rule.type === "logical") {
+    if (!Array.isArray(rule.rules) || !rule.rules.length) return false;
+    return rule.mode === "or"
+      ? rule.rules.every((r) => iranConstrained(r, iranSets))
+      : rule.mode === "and" && rule.rules.some((r) => iranConstrained(r, iranSets));
+  }
+  // Matchers in one rule are OR-ed: every destination matcher present
+  // must itself be Iranian, or a site-ir rule with a foreign suffix
+  // beside it would resolve that suffix locally too.
+  const matchers = ["domain", "domain_suffix", "domain_keyword",
+    "domain_regex", "rule_set", "geosite", "geoip", "ip_cidr"]
+    .filter((k) => hasValues(rule[k]));
+  if (!matchers.length || rule.ip_is_private !== undefined) return false;
+  return matchers.every((key) => {
+    const values = Array.isArray(rule[key]) ? rule[key] : [rule[key]];
+    if (key === "rule_set") {
+      return values.every((t) => iranSets.has(t));
+    }
+    if (key === "domain" || key === "domain_suffix") {
+      // Bare "ir" as a suffix would also match names merely ending in
+      // those letters; only the .ir namespace itself is Iranian.
+      return values.every((v) => typeof v === "string"
+        && ((key === "domain" && v.toLowerCase() === "ir")
+            || v.toLowerCase() === ".ir" || v.toLowerCase().endsWith(".ir")));
+    }
+    return false;
+  });
+}
+
+// Panel DNS, accepted only when provably leak-safe; null keeps the
+// built-in DNS. The panel's core config DNS is server-side DNS, so a
+// typed section is not evidence it belongs on a phone: every non-local
+// server must detour through the proxy, the final server must be
+// proxied, a local server may be referenced only by Iran-constrained
+// rules, and fake-IP / client_subnet (ECS) are not accepted. Returns
+// the normalised DNS plus a local bootstrap resolver tag — the tunnel
+// hostname must resolve before any proxy exists, so the bootstrap
+// resolver is never the proxied one.
+function safePanelDns(rawDns, name, definedRuleSets, wantedResolver, iranSets) {
+  if (!isPlainObject(rawDns) || !Array.isArray(rawDns.servers)
+      || !rawDns.servers.length || rawDns.client_subnet !== undefined
+      || rawDns.fakeip !== undefined) return null;
+  const dns = translatePanelTags(rawDns, name);
+  const byTag = new Map();
+  for (const server of dns.servers) {
+    if (!isPlainObject(server) || typeof server.tag !== "string" || !server.tag
+        || server.tag === "proxy" || byTag.has(server.tag)
+        || typeof server.type !== "string"
+        || server.client_subnet !== undefined) return null;
+    const proxied = server.detour === name;
+    const local = server.type === "local"
+      && (server.detour === undefined || server.detour === "direct");
+    if (!["https", "tls", "tcp", "udp", "quic", "h3"].includes(server.type)
+        && !local) return null;
+    if (!proxied && !local) return null;
+    // A proxied resolver must be an IP literal: a hostname would need a
+    // resolver of its own (a local leak of that name at best, a bootstrap
+    // loop at worst), and a missing server would make sing-box reject
+    // the whole profile. The built-in DoH covers both cases.
+    if (proxied && !(typeof server.server === "string"
+        && (/^(\d{1,3}\.){3}\d{1,3}$/.test(server.server)
+            || /^[0-9a-f:]+$/i.test(server.server) && server.server.includes(":")))) return null;
+    delete server.domain_resolver;
+    if (local) delete server.server;
+    byTag.set(server.tag, { server, proxied, local });
+  }
+  const proxiedTags = [...byTag].filter(([, v]) => v.proxied).map(([t]) => t);
+  if (!proxiedTags.length) return null;
+  if (dns.rules !== undefined && !Array.isArray(dns.rules)) return null;
+  for (const rule of dns.rules || []) {
+    if (!isPlainObject(rule) || rule.client_subnet !== undefined) return null;
+    if (rule.action !== undefined
+        && !["route", "reject", "predefined"].includes(rule.action)) return null;
+    // A DNS rule naming an undefined rule-set rejects the whole profile.
+    const refs = [];
+    (function collect(v) {
+      if (Array.isArray(v)) return v.forEach(collect);
+      if (!isPlainObject(v)) return;
+      for (const [k, x] of Object.entries(v)) {
+        if (k === "rule_set") refs.push(...(Array.isArray(x) ? x : [x]));
+        else collect(x);
+      }
+    })(rule);
+    if (!refs.every((t) => definedRuleSets.has(t))) return null;
+    if (JSON.stringify(rule).includes('"client_subnet"')) return null;
+    // A per-rule strategy could quietly undo ipv4_only; an outbound
+    // matcher naming a server-side tag can reject the profile.
+    delete rule.strategy; delete rule.disable_cache;
+    if (rule.outbound !== undefined
+        && !valuesOf(rule, "outbound").every((t) => [name, "direct", "any"].includes(t))) return null;
+    // A catch-all reject/predefined would break every lookup.
+    if (["reject", "predefined"].includes(rule.action)
+        && !Object.keys(rule).some((k) => !["action", "server", "rcode", "answer",
+             "ns", "extra", "type", "mode", "invert"].includes(k))) return null;
+    if (rule.server !== undefined) {
+      const target = byTag.get(rule.server);
+      if (!target) return null;
+      if (target.local && !iranConstrained(rule, iranSets)) return null;
+    } else if (rule.action === undefined || rule.action === "route") {
+      return null;
+    }
+  }
+  if (dns.final !== undefined && !proxiedTags.includes(dns.final)) return null;
+  dns.final = dns.final || proxiedTags[0];
+  dns.strategy = "ipv4_only";
+  dns.reverse_mapping = true;
+  delete dns.disable_cache; delete dns.independent_cache;
+  let bootstrap = [...byTag].find(([, v]) => v.local)?.[0];
+  if (!bootstrap) {
+    bootstrap = byTag.has("local") ? "bootstrap-local" : "local";
+    if (byTag.has(bootstrap)) return null;
+    dns.servers.push({ tag: bootstrap, type: "local", detour: "direct" });
+  }
+  const resolver = byTag.get(wantedResolver)?.local ? wantedResolver : bootstrap;
+  return { dns, resolver };
+}
+
+// One rule list, with or without panel rules, so the order can never
+// drift: sniff first (without it `protocol: dns` and domain rules have
+// nothing to match on a TUN), DNS hijacked by protocol or port 53,
+// multicast rejected, Iran and private addresses direct, then guarded
+// panel rules. The final outbound is always the proxy.
+function builtInRules() {
+  return [
+    { action: "sniff" },
+    { type: "logical", mode: "or",
+      rules: [{ protocol: "dns" }, { port: 53 }], action: "hijack-dns" },
+    { ip_cidr: ["224.0.0.0/3", "ff00::/8"], action: "reject" },
+    { rule_set: ["site-ir", "geoip-ir"], outbound: "direct" },
+    { ip_is_private: true, outbound: "direct" },
+  ];
+}
+
 // Merge the panel's routing (KV key panel:subjson, written by sync.py
 // from s-ui setting `subJsonExt`, falling back to the core `config`
 // route/dns) into the profile s-ui itself would have built. The built-in
@@ -128,22 +373,6 @@ function panelRuleRefsValid(value, defined, name) {
 // there is no panel routing, the built-in bypass is the whole story.
 function applyPanelRoutes(profile, ext, name, origin) {
   if (!ext || typeof ext !== "object") return;
-  if (ext.dns && typeof ext.dns === "object" && Array.isArray(ext.dns.servers)
-      && ext.dns.servers.length
-      && ext.dns.servers.every((s) => s && typeof s === "object" && typeof s.type === "string")) {
-    // New (sing-box >= 1.12) DNS format only: a legacy address-string
-    // server would make SFA reject the whole profile, so keep ours then.
-    profile.dns = translatePanelTags(ext.dns, name);
-    const serverTags = ext.dns.servers.map((s) => s.tag).filter(Boolean);
-    if (typeof ext.default_domain_resolver === "string" && serverTags.includes(ext.default_domain_resolver)) {
-      profile.route.default_domain_resolver = ext.default_domain_resolver;
-    } else if (serverTags.length) {
-      // No resolver named: fall back to the last DNS server, as s-ui
-      // does (jsonService.go fallbackDomainResolver) — otherwise the
-      // route would point at our "local" server, which no longer exists.
-      profile.route.default_domain_resolver = serverTags[serverTags.length - 1];
-    }
-  }
   if (Array.isArray(ext.rule_set) && ext.rule_set.length) {
     const seen = new Set();
     const merged = [];
@@ -166,16 +395,36 @@ function applyPanelRoutes(profile, ext, name, origin) {
         t.http_client = "direct-http";
         delete t.download_detour;
       }
-      // A remote rule-set without an explicit HTTP client falls back to
-      // the route's default_http_client (implicit since sing-box 1.14
-      // removed download_detour). Make it explicit so a missing default
-      // can never break rule-set downloads at client startup.
-      if (t && t.type === "remote" && !t.http_client && !t.download_detour) {
-        t.http_client = "proxy-http";
+      // Current sing-box downloads rule-sets through a named HTTP
+      // client; download_detour is the deprecated spelling. Translate
+      // it (keeping an explicit direct download direct) and make the
+      // client explicit, so neither spelling can break client startup.
+      if (t && t.type === "remote") {
+        if (!t.http_client) {
+          t.http_client = t.download_detour === "direct" ? "direct-http" : "proxy-http";
+        }
+        delete t.download_detour;
       }
       merged.push(t);
     }
     profile.route.rule_set = merged;
+  }
+  // Rule-sets first, so DNS rules can be checked against what is
+  // actually defined. Unsafe or legacy panel DNS keeps the built-in
+  // DNS: never a local final, never an unproxied foreign resolver.
+  const definedSets = new Set(
+    (profile.route.rule_set || []).map((rs) => rs && rs.tag).filter(Boolean));
+  // Only the built-in Iran set and the known Worker-served category-ir
+  // file may resolve locally: a panel set merely *tagged* geosite-ir
+  // can contain anything.
+  const iranSets = new Set(["site-ir"]);
+  if ((profile.route.rule_set || []).some((rs) => rs.tag === "geosite-ir"
+      && rs.url === origin + GEOSITE_SRS_PATH)) iranSets.add("geosite-ir");
+  const panelDns = safePanelDns(ext.dns, name, definedSets,
+                                ext.default_domain_resolver, iranSets);
+  if (panelDns) {
+    profile.dns = panelDns.dns;
+    profile.route.default_domain_resolver = panelDns.resolver;
   }
   if (Array.isArray(ext.rules) && ext.rules.length) {
     // A rule referencing a rule-set that is not defined anywhere would
@@ -186,21 +435,15 @@ function applyPanelRoutes(profile, ext, name, origin) {
     const panelRules = ext.rules
       .map((r) => translatePanelRule(r, name))
       .filter(Boolean)
-      .filter((r) => panelRuleRefsValid(r, defined, name));
+      .filter((r) => panelRuleRefsValid(r, defined, name))
+      .filter((r) => panelRuleLeakSafe(r, directSafeRuleSets(profile.route.rule_set)));
     if (panelRules.length) {
-      profile.route.rules = [
-        { protocol: "dns", action: "hijack-dns" },
-        { rule_set: ["site-ir", "geoip-ir"], outbound: "direct" },
-        ...panelRules,
-        { ip_is_private: true, outbound: "direct" },
-        { ip_cidr: ["224.0.0.0/3", "ff00::/8"], action: "reject" },
-      ];
+      profile.route.rules = [...builtInRules(), ...panelRules];
     }
   }
-  if (typeof ext.final === "string" && ext.final) {
-    if (ext.final === "proxy") profile.route.final = name;
-    else if (ext.final === "direct") profile.route.final = "direct";
-  }
+  // ext.final is deliberately not honoured: "proxy" is already the
+  // final, and "direct" would leak everything no rule matched.
+  profile.route.final = name;
 }
 
 // The Iran IP list (geoip-ir.srs) used to be downloaded by every client
@@ -359,9 +602,15 @@ function singboxProfile(b64, panelExt, origin) {
         // everything else through the remote DoH server (via proxy).
         rules: [
           { rule_set: "site-ir", action: "route", server: "local" },
-          { action: "route", server: "remote" },
         ],
-        final: "local",
+        // The default is the proxied resolver, stated once — not a
+        // local final shadowed by a catch-all rule. IPv4-only because
+        // the installer never proves VPS IPv6 egress (see
+        // docs/LEAKS_AND_UPDATES.md); reverse mapping lets an
+        // unsniffable connection still match a domain rule.
+        final: "remote",
+        strategy: "ipv4_only",
+        reverse_mapping: true,
       },
       inbounds: [
         { type: "tun", tag: "tun-in", address: ["172.19.0.1/30"], auto_route: true, strict_route: true, stack: "mixed" },
@@ -403,12 +652,7 @@ function singboxProfile(b64, panelExt, origin) {
         // sing-box >= 1.11 rule actions: the legacy "dns" and "block"
         // special outbounds were removed in 1.13, so DNS is intercepted
         // with hijack-dns and multicast is rejected with a rule action.
-        rules: [
-          { protocol: "dns", action: "hijack-dns" },
-          { rule_set: ["site-ir", "geoip-ir"], outbound: "direct" },
-          { ip_is_private: true, outbound: "direct" },
-          { ip_cidr: ["224.0.0.0/3", "ff00::/8"], action: "reject" },
-        ],
+        rules: builtInRules(),
         final: name,
         default_domain_resolver: "local",
         default_http_client: "proxy-http",

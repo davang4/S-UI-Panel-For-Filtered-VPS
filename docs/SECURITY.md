@@ -70,13 +70,19 @@ so it is documented here, not built in.
 ## Supply chain
 
 - `install.sh` downloads `s-ui` and `cloudflared` from their GitHub
-  releases over HTTPS. `s-ui` defaults to the newest release
-  (`releases/latest`); set `SUI_VERSION=x.y.z` to pin a version
-  deliberately, e.g. after a new release breaks something.
-  `cloudflared` stays pinned (`CFD_VERSION`) with its published
-  `.sha256` verified when available; s-ui publishes no checksum, so
-  the downloaded binary is verified by running it before it replaces
-  the old one (`update-sui` also keeps a timestamped backup).
+  releases over HTTPS, and every maintenance change checks both for
+  updates (`check_and_update_binaries`; the full policy, including
+  which commands never upgrade anything, is in
+  [LEAKS_AND_UPDATES.md](LEAKS_AND_UPDATES.md)). `SUI_VERSION=x.y.z`
+  and `CFD_VERSION=x.y.z` pin a version deliberately. cloudflared is
+  accepted only with a verified SHA-256 — the GitHub API's digest for
+  the exact asset, or its exact release-notes checksum line; no
+  checksum means no install. s-ui publishes no checksum, so the
+  downloaded binary must run and report the expected version, the
+  DB + state are snapshotted first, a timestamped old binary is kept,
+  and a panel that does not answer after the restart is rolled back.
+  A failed update check keeps the working install; no update changes
+  the subscription secret, Worker, KV namespace or address.
 - `sync.py` and `sui_setup.py` are Python stdlib only; `worker.js` has
   no dependencies.
 - The installer opens no public ports and changes no firewall rules;

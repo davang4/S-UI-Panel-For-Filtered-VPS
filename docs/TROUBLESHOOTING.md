@@ -117,15 +117,19 @@ Then check the fixed panel URL again after ~60 s. If a server never
 got a fixed address at all, `show` says "worker not deployed yet" —
 re-run `deploy-worker` and look for the "worker URL" line.
 
-## Panel DNS replaced the Worker's DNS
+## Panel DNS did not apply
 
-When the panel's `subJsonExt` contains a `dns` section with typed
-servers, the Worker uses the panel's DNS wholesale (guard: every
-server must have a `type` field, otherwise the Worker's own DoH DNS
-is kept). Typical panel DNS: TCP `8.8.8.8:53` via the proxy for
-everything, local resolver for Iranian domains. If that breaks a
-client, clear the panel's DNS section and re-sync — the Worker's
-built-in DNS (DoH `1.1.1.1` via proxy, local for `.ir`) returns.
+Panel DNS is accepted only when it is provably leak-safe: every
+non-local server detours through the proxy, the final server is
+proxied, a local server is referenced only by Iran-constrained rules,
+and there is no fake-IP or `client_subnet` (see
+[LEAKS_AND_UPDATES.md](LEAKS_AND_UPDATES.md)). Anything else — a stock
+server-side core `config` DNS, a direct resolver, a local final, a
+legacy address-string server — keeps the Worker's built-in DNS (DoH
+`1.1.1.1` via proxy, local for Iranian names) instead of leaking or
+breaking every client. The same guard drops a panel `final: "direct"`
+and catch-all or network-only direct rules; explicit rules for named
+destinations still apply.
 
 ## `install.sh` fails
 

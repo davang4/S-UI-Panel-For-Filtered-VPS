@@ -10,6 +10,7 @@ node tests/test_worker.mjs    # worker: panel-rule guards, profile, /health
 bash tests/test_install.sh    # installer: health check, pre-change backup, path unit
 bash tests/test_reconcile.sh  # existing DB ports, stale origin, reboot units
 bash tests/test_preserve.sh   # subscription addresses never change silently
+bash tests/test_updates.sh    # update policy: verified, rollback, change paths
 python3 tests/test_watchdog.py # watchdog recovery, cooldown, calm healthy run
 python3 tests/test_alerts.py
 python3 tests/test_sui_setup.py
@@ -89,3 +90,11 @@ Add a test before changing the behaviour it covers.
   duplicating; failed self-recognition persists no fallback names;
   lost `state.env` reuses the DB identity; a DB-less backup is refused
   over an existing panel.
+
+- `test_updates.sh` — verified cloudflared update (running tunnels
+  only, panel-off respected, hostname synced, state byte-identical),
+  already-latest no-op, failed checks keep the working install,
+  unhealthy tunnel rollback, no silent downgrade, and the update
+  check wired into maintenance changes only. `test_worker.mjs` also
+  covers the leak guards: sniff/DNS hijack order, IPv4-only, global
+  panel leaks dropped, named rules kept, unsafe panel DNS refused.

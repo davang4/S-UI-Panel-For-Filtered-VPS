@@ -62,8 +62,11 @@ const rules = profile.route.rules;
 const dump = JSON.stringify(rules);
 
 // Bypass first, before any panel rule.
-assert.deepEqual(rules[1], { rule_set: ["site-ir", "geoip-ir"], outbound: "direct" });
-assert.deepEqual(rules[0], { protocol: "dns", action: "hijack-dns" });
+assert.deepEqual(rules[0], { action: "sniff" });
+assert.equal(rules[1].action, "hijack-dns");
+assert.ok(rules.findIndex((r) => r.rule_set?.includes("geoip-ir"))
+  < rules.findIndex((r) => JSON.stringify(r).includes("ads.example")),
+  "Iran bypass before panel rules");
 // Valid rules present.
 assert.ok(dump.includes("ads.example"), "ads block rule kept");
 assert.ok(dump.includes("cn.example"), "direct rule kept");
@@ -79,9 +82,8 @@ assert.ok(
 
 // Without panel routing the profile still builds with the bypass only.
 const plain = await fetchProfile(null);
-assert.deepEqual(plain.route.rules[1], {
-  rule_set: ["site-ir", "geoip-ir"], outbound: "direct",
-});
+assert.ok(plain.route.rules.some((r) =>
+  JSON.stringify(r) === JSON.stringify({ rule_set: ["site-ir", "geoip-ir"], outbound: "direct" })));
 
 // geoip-ir comes from this worker itself (not GitHub), downloaded
 // directly — no proxy detour, so startup works while the tunnel is down.
@@ -608,5 +610,174 @@ proxyReply = () => { throw new Error("tunnel down"); };
 r = await worker.fetch(new Request("https://w/panel/"), panelEnv, {});
 assert.equal(r.status, 502, "upstream failure is a 502, not a crash");
 globalThis.fetch = realFetch;
+
+// --- leak guards (docs/LEAKS_AND_UPDATES.md) ---
+{
+  const p0 = await fetchProfile(null);
+  assert.deepEqual(p0.route.rules[0], { action: "sniff" },
+    "sniff first, or protocol/domain rules match nothing on a TUN");
+  assert.deepEqual(p0.route.rules[1], { type: "logical", mode: "or",
+    rules: [{ protocol: "dns" }, { port: 53 }], action: "hijack-dns" },
+    "plaintext DNS hijacked by protocol or port");
+  assert.equal(p0.dns.final, "remote");
+  assert.equal(p0.dns.strategy, "ipv4_only");
+  assert.equal(p0.dns.reverse_mapping, true);
+  assert.equal(p0.dns.servers.find((x) => x.tag === "remote").detour, "client-one");
+  assert.deepEqual(p0.dns.rules,
+    [{ rule_set: "site-ir", action: "route", server: "local" }],
+    "local DNS only for Iranian names");
+  assert.equal(p0.route.default_domain_resolver, "local", "bootstrap stays local");
+  assert.equal(p0.route.final, "client-one");
+  const tun = p0.inbounds.find((x) => x.type === "tun");
+  assert.deepEqual(tun.address, ["172.19.0.1/30"], "IPv4-only TUN, deliberately");
+  assert.equal(tun.strict_route, true);
+  const dump0 = JSON.stringify(p0.route.rules);
+  assert.ok(!dump0.includes('"stun"') && !dump0.includes('"port":443'),
+    "UDP/QUIC/STUN proxied, not blocked wholesale");
+
+  // Global panel leaks are dropped; named direct rules still apply.
+  const leaky = await fetchProfile({
+    final: "direct",
+    rules: [
+      { outbound: "direct" },
+      { network: "udp", outbound: "direct" },
+      { port: 443, outbound: "direct" },
+      { ip_cidr: ["0.0.0.0/0"], outbound: "direct" },
+      { rule_set: ["site-ir"], invert: true, outbound: "direct" },
+      { type: "logical", mode: "or",
+        rules: [{ domain_suffix: ["ok.example"] }, { network: "udp" }],
+        outbound: "direct" },
+      { action: "bypass", domain_suffix: ["bypass.example"] },
+      { action: "resolve", server: "local" },
+      { domain_suffix: ["ok2.example"], ip_cidr: ["0.0.0.0/0"], outbound: "direct" },
+      { domain_regex: [".*"], outbound: "direct" },
+      { domain_suffix: ["named.example"], outbound: "direct" },
+      { ip_cidr: ["203.0.113.0/24"], outbound: "direct" },
+    ],
+  });
+  const ld = JSON.stringify(leaky.route.rules);
+  assert.equal(leaky.route.final, "client-one", "panel final direct ignored");
+  assert.ok(!ld.includes("bypass.example") && !ld.includes('"resolve"')
+    && !ld.includes("0.0.0.0/0") && !ld.includes('"invert"')
+    && !ld.includes('"network":"udp"'), "global direct/bypass/resolve rules dropped");
+  assert.ok(ld.includes("named.example") && ld.includes("203.0.113.0/24"),
+    "explicit named direct rules kept");
+
+  // Unsafe panel DNS keeps the built-in DNS, in every shape.
+  const badDns = [
+    { servers: [{ tag: "c", type: "https", server: "1.1.1.1" }] },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "direct" }] },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" },
+                { tag: "l", type: "local" }], final: "l" },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" },
+                { tag: "l", type: "local" }],
+      rules: [{ action: "route", server: "l" }] },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" },
+                { tag: "l", type: "local" }],
+      rules: [{ domain_suffix: ["example.com"], action: "route", server: "l" }] },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" },
+                { tag: "l", type: "local" }],
+      rules: [{ rule_set: "site-ir", domain_suffix: ["example.com"],
+                action: "route", server: "l" }] },
+    { servers: [{ tag: "f", type: "fakeip", inet4_range: "198.18.0.0/15" }] },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" }],
+      client_subnet: "203.0.113.0/24" },
+    { servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" }],
+      rules: [{ rule_set: "no-such-set", action: "route", server: "r" }] },
+    { servers: [{ tag: "r", address: "https://1.1.1.1/dns-query" }] },
+  ];
+  for (const dns of badDns) {
+    const p = await fetchProfile({ dns });
+    assert.equal(p.dns.final, "remote", "unsafe panel DNS rejected");
+    assert.equal(p.route.default_domain_resolver, "local");
+  }
+  // Provably safe panel DNS applies, normalised, with a local bootstrap
+  // even when the panel named the proxied server as the resolver.
+  const good = await fetchProfile({
+    default_domain_resolver: "r",
+    dns: {
+      servers: [{ tag: "r", type: "tcp", server: "8.8.8.8", detour: "proxy" },
+                { tag: "l", type: "local" }],
+      rules: [{ rule_set: "site-ir", action: "route", server: "l" }],
+      strategy: "prefer_ipv6", disable_cache: true,
+    },
+  });
+  assert.equal(good.dns.final, "r");
+  assert.equal(good.dns.servers.find((x) => x.tag === "r").detour, "client-one");
+  assert.equal(good.dns.strategy, "ipv4_only");
+  assert.equal(good.dns.reverse_mapping, true);
+  assert.equal(good.dns.disable_cache, undefined);
+  assert.equal(good.route.default_domain_resolver, "l",
+    "bootstrap resolver is never the proxied server");
+  const noLocal = await fetchProfile({ dns: {
+    servers: [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" }] } });
+  assert.equal(noLocal.route.default_domain_resolver, "local",
+    "a local bootstrap is added when the panel has none");
+}
+
+// Inspector regressions: catch-alls in disguise, action variants, and
+// DNS that is only nominally safe.
+{
+  const p = await fetchProfile({
+    rule_set: [
+      { tag: "sneaky", type: "inline", rules: [{ ip_cidr: ["0.0.0.0/0"] }] },
+      { tag: "named-set", type: "inline", rules: [{ domain_suffix: ["named-set.example"] }] },
+      { tag: "phone-file", type: "local", path: "x.srs" },
+      { tag: "legacy-dl", type: "remote", format: "binary",
+        url: "https://cdn.example.invalid/x.srs", download_detour: "direct" },
+    ],
+    rules: [
+      { rule_set: ["sneaky"], outbound: "direct" },
+      { rule_set: ["phone-file"], outbound: "direct" },
+      { ip_cidr: ["0.0.0.0/1", "128.0.0.0/1"], outbound: "direct" },
+      { ip_cidr: ["::/1"], outbound: "direct" },
+      { domain_suffix: [".com"], outbound: "direct" },
+      { domain_regex: ["."], outbound: "direct" },
+      { package_name_regex: [".*"], outbound: "direct" },
+      { domain_keyword: ["om"], outbound: "direct" },
+      { geosite: ["cn"], outbound: "direct" },
+      { action: "route-options", override_address: "203.0.113.9" },
+      { action: "teleport", domain_suffix: ["x.example"] },
+      { action: "hijack-dns" },
+      { network: "udp", port: 443, action: "reject" },
+      { protocol: "stun", action: "reject" },
+      { type: "logical", mode: "or",
+        rules: [{ domain_suffix: ["ok.example"] }, { domain_regex: ["."] }],
+        outbound: "direct" },
+      { rule_set: ["named-set"], outbound: "direct" },
+    ],
+  });
+  const d = JSON.stringify(p.route.rules);
+  assert.ok(!d.includes("sneaky") && !d.includes("phone-file")
+    && !d.includes("/1") && !d.includes('".com"') && !d.includes("domain_regex")
+    && !d.includes("package_name_regex") && !d.includes("geosite")
+    && !d.includes("route-options") && !d.includes("teleport")
+    && !d.includes('"stun"') && !d.includes('"port":443'),
+    "disguised catch-alls, action variants and UDP blocks dropped");
+  assert.equal(p.route.rules.filter((r) => r.action === "hijack-dns").length, 1,
+    "only the built-in DNS hijack");
+  assert.ok(d.includes("named-set"), "named inline set still applies");
+  const legacy = p.route.rule_set.find((r) => r.tag === "legacy-dl");
+  assert.equal(legacy.http_client, "direct-http");
+  assert.equal(legacy.download_detour, undefined, "deprecated spelling translated");
+
+  const servers = [{ tag: "r", type: "https", server: "1.1.1.1", detour: "proxy" },
+                   { tag: "l", type: "local" }];
+  // A set merely tagged geosite-ir, a hostname/missing proxied resolver,
+  // and a catch-all DNS reject all keep the built-in DNS.
+  for (const ext of [
+    { rule_set: [{ tag: "geosite-ir", type: "inline", rules: [{ domain_regex: ["."] }] }],
+      dns: { servers, rules: [{ rule_set: "geosite-ir", action: "route", server: "l" }] } },
+    { dns: { servers: [{ tag: "r", type: "https", server: "dns.example", detour: "proxy" }] } },
+    { dns: { servers: [{ tag: "r", type: "https", detour: "proxy" }] } },
+    { dns: { servers, rules: [{ action: "reject" }] } },
+    { dns: { servers, rules: [{ domain_suffix: ["ir"], action: "route", server: "l" }] } },
+  ]) {
+    assert.equal((await fetchProfile(ext)).dns.final, "remote", "nominally safe DNS refused");
+  }
+  const good = await fetchProfile({ dns: { servers,
+    rules: [{ rule_set: "site-ir", action: "route", server: "l", strategy: "prefer_ipv6" }] } });
+  assert.equal(good.dns.rules[0].strategy, undefined, "per-rule strategy cannot undo ipv4_only");
+}
 
 console.log("worker tests: OK");

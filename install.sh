@@ -13,8 +13,10 @@
 # s-ui is fetched from its GitHub releases and defaults to the NEWEST
 # release (latest/download), so a fresh install always gets the current
 # version. Set SUI_VERSION=x.y.z to pin one deliberately instead, e.g.
-# after a new release breaks something. cloudflared stays pinned
-# (CFD_VERSION) with a checksum check, because it never needs features.
+# after a new release breaks something. cloudflared is checked the
+# same way and updated only from a SHA-256-verified GitHub release
+# (CFD_VERSION=x.y.z pins it). Every maintenance change runs both
+# checks: see check_and_update_binaries and docs/LEAKS_AND_UPDATES.md.
 set -u
 # Secrets live all over this install (state, DB, backups, logs): default
 # everything we create to owner-only. Binaries/scripts get an explicit
@@ -25,19 +27,18 @@ umask 077
 PANEL_PORT="${PANEL_PORT:-2095}"
 SUB_PORT="${SUB_PORT:-2096}"
 IN_PORT="${IN_PORT:-10087}"
-CFD_VERSION="2026.11.2"
+CFD_VERSION_FALLBACK="2026.11.2"
+CFD_VERSION_REQ="${CFD_VERSION:-}"
 # filtersui's own version (semver). Bump on every behaviour-changing
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.3.0"
+FILTERSUI_VERSION="1.4.0"
 if [ -n "${SUI_VERSION:-}" ]; then
   SUI_URL="https://github.com/alireza0/s-ui/releases/download/v${SUI_VERSION}/s-ui-linux-amd64.tar.gz"
 else
   SUI_URL="https://github.com/alireza0/s-ui/releases/latest/download/s-ui-linux-amd64.tar.gz"
 fi
-CFD_URL="https://github.com/cloudflare/cloudflared/releases/download/${CFD_VERSION}/cloudflared-linux-amd64"
-CFD_SHA_URL="${CFD_URL}.sha256"
 # One Worker + KV namespace serves exactly ONE server. A second server
 # MUST use different names (same account and token are fine):
 #   WORKER_NAME=example-panel-2 KV_TITLE=example-panel-2 sudo -E bash install.sh install
@@ -236,9 +237,12 @@ download_sui() {
   # verify it runs. Does NOT swap it in — the caller does that, so a
   # failed download can never leave a broken or missing binary behind.
   # Returns 0 on success, 1 on failure.
-  local tmptgz="${DIR}/s-ui.tar.gz"
+  local tmptgz="${DIR}/s-ui.tar.gz" url="${SUI_URL}"
+  # A known target is downloaded by its own tag, so a release landing
+  # between the check and the download cannot swap in another version.
+  [ -n "${1:-}" ] && url="https://github.com/alireza0/s-ui/releases/download/v${1}/s-ui-linux-amd64.tar.gz"
   mkdir -p "${BIN}" "${DIR}"
-  curl -fL --retry 3 -o "${tmptgz}" "${SUI_URL}" || { echo "s-ui download failed: ${SUI_URL}" >&2; return 1; }
+  curl -fL --retry 3 -o "${tmptgz}" "${url}" || { echo "s-ui download failed: ${url}" >&2; return 1; }
   tar xzf "${tmptgz}" -C "${DIR}" s-ui/sui >/dev/null 2>&1 || { echo "s-ui extract failed" >&2; return 1; }
   mv "${DIR}/s-ui/sui" "${BIN}/sui.new"
   rmdir "${DIR}/s-ui" 2>/dev/null || true
@@ -249,39 +253,71 @@ download_sui() {
   return 0
 }
 
+cloudflared_release_info() {
+  # cloudflared_release_info [TAG] — print "<version>\t<sha256>" for the
+  # latest (or tagged) GitHub release, or nothing. The checksum is the
+  # GitHub API's digest for the exact cloudflared-linux-amd64 asset, or
+  # the exact checksum line for that asset in the release notes. There
+  # is no .sha256 sidecar to hope for: no verified checksum, no update.
+  local url="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+  if [ -n "${1:-}" ]; then
+    printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' || return 1
+    url="https://api.github.com/repos/cloudflare/cloudflared/releases/tags/${1}"
+  fi
+  curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" "${url}" 2>/dev/null \
+    | python3 -c '
+import json, re, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+version = str(doc.get("tag_name") or "").lstrip("v")
+if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", version):
+    sys.exit(1)
+sha = ""
+for asset in doc.get("assets") or []:
+    if isinstance(asset, dict) and asset.get("name") == "cloudflared-linux-amd64":
+        m = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest") or ""))
+        if m:
+            sha = m.group(1)
+if not sha:
+    m = re.search(r"(?m)^cloudflared-linux-amd64:\s*([0-9a-f]{64})\s*$",
+                  str(doc.get("body") or ""))
+    sha = m.group(1) if m else ""
+if not sha:
+    sys.exit(1)
+print(version + "\t" + sha)
+' 2>/dev/null
+}
+
 download_cloudflared() {
-  # Download to cloudflared.new and swap it in only after verification,
-  # so a failed/corrupt download never touches an existing binary.
-  # The .sha256 sidecar's filename is NOT assumed (it names the release
-  # asset, not our .new file): the hash itself is parsed and compared.
-  # A checksum that is present and mismatches is fatal and the download
-  # is deleted. No sidecar (or no hash in it) stays a warning, as
-  # before: the pinned release over HTTPS is the fallback guarantee,
-  # and refusing would brick installs if the sidecar ever moves.
-  local new="${BIN}/cloudflared.new" side="${BIN}/cloudflared.new.sha256"
-  local want got
+  # download_cloudflared VERSION SHA256 — fetch that exact release into
+  # cloudflared.new and verify it before any caller may swap it in:
+  # SHA-256 must match, the binary must run, and it must report the
+  # version that was asked for. Any failure deletes the download and
+  # leaves an existing binary untouched.
+  local version="${1:-}" want="${2:-}" new="${BIN}/cloudflared.new" got
+  case "${version}" in ''|*[!0-9.]*) echo "cloudflared: no valid version" >&2; return 1 ;; esac
+  case "${want}" in *[!0-9a-f]*|'') echo "cloudflared: no verified checksum" >&2; return 1 ;; esac
+  [ "${#want}" = "64" ] || { echo "cloudflared: no verified checksum" >&2; return 1; }
   mkdir -p "${BIN}"
-  echo "downloading cloudflared ${CFD_VERSION}..."
-  curl -fL --retry 3 -o "${new}" "${CFD_URL}" \
+  echo "downloading cloudflared ${version}..."
+  curl -fL --retry 3 -o "${new}" \
+    "https://github.com/cloudflare/cloudflared/releases/download/${version}/cloudflared-linux-amd64" \
     || { rm -f "${new}"; echo "cloudflared download failed" >&2; return 1; }
-  want=""
-  if curl -fsL --retry 2 -o "${side}" "${CFD_SHA_URL}" 2>/dev/null; then
-    want=$(grep -oiE '[0-9a-f]{64}' "${side}" 2>/dev/null | head -1 | tr 'A-Z' 'a-z')
+  got=$(sha256sum "${new}" | awk '{print $1}')
+  if [ "${got}" != "${want}" ]; then
+    rm -f "${new}"
+    echo "cloudflared checksum mismatch — download deleted, refusing to install" >&2
+    return 1
   fi
-  rm -f "${side}"
-  if [ -n "${want}" ]; then
-    got=$(sha256sum "${new}" | awk '{print $1}')
-    if [ "${got}" != "${want}" ]; then
-      rm -f "${new}"
-      echo "cloudflared checksum mismatch — download deleted, refusing to install" >&2
-      return 1
-    fi
-    echo "cloudflared checksum OK"
-  else
-    echo "warning: cloudflared checksum file unavailable, skipping verification"
-  fi
+  echo "cloudflared checksum OK"
   chmod +x "${new}"
-  mv "${new}" "${BIN}/cloudflared"
+  if ! "${new}" --version 2>/dev/null | head -1 | grep -Fq -- "${version}"; then
+    rm -f "${new}"
+    echo "downloaded cloudflared does not run as ${version}" >&2
+    return 1
+  fi
 }
 
 download_binaries() {
@@ -292,7 +328,18 @@ download_binaries() {
     mv "${BIN}/sui.new" "${BIN}/sui"
   fi
   if [ ! -x "${BIN}/cloudflared" ]; then
-    download_cloudflared || die "cloudflared download failed"
+    # Fresh: the newest verified release, or the known fallback tag
+    # (still verified) when the latest check is unavailable. Never an
+    # unverified binary.
+    local info version sha
+    info=$(cloudflared_release_info "${CFD_VERSION_REQ:-}") || info=""
+    if [ -z "${info}" ] && [ -z "${CFD_VERSION_REQ:-}" ]; then
+      info=$(cloudflared_release_info "${CFD_VERSION_FALLBACK}") || info=""
+    fi
+    [ -n "${info}" ] || die "could not get a verified cloudflared release from GitHub; nothing unverified was installed (check the network and re-run)"
+    version="${info%%$'\t'*}"; sha="${info##*$'\t'}"
+    download_cloudflared "${version}" "${sha}" || die "cloudflared download failed"
+    mv "${BIN}/cloudflared.new" "${BIN}/cloudflared"
   fi
   "${BIN}/sui" -v >/dev/null 2>&1 || die "sui binary does not run"
   "${BIN}/cloudflared" --version >/dev/null 2>&1 || die "cloudflared binary does not run"
@@ -2038,6 +2085,7 @@ cmd_change_subdomain() {
   echo "new worker URL: https://${WORKER_NAME}.${SUBDOMAIN}.workers.dev"
   echo "new fixed panel address: https://${WORKER_NAME}.${SUBDOMAIN}.workers.dev${PANEL_BASE_PATH:-/app/}"
   set_panel_suburi
+  check_and_update_binaries
   echo "Done. On each OTHER server on this account, re-run: sudo sui-vpn deploy-worker"
 }
 
@@ -2240,6 +2288,9 @@ cmd_install() {
   systemctl enable --now sui-sync.timer >/dev/null 2>&1 || true
   systemctl enable --now sui-sync.path >/dev/null 2>&1 || true
   systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
+  # Update policy: a re-run checks the existing binaries too (a fresh
+  # install just fetched the newest, so this is a no-op check).
+  check_and_update_binaries
   python3 "${DIR}/sync.py" || echo "first sync failed (see above); timer will retry every 60s"
   # run_checks reports a public-tunnel FAIL but install does not die here:
   # quick-tunnel propagation/provider outages are transient, the install
@@ -2356,6 +2407,7 @@ cmd_panel_on() {
   # ensure: a tunnel left running on an old port is restarted, a
   # stopped one is started, a correct one keeps its hostname.
   reconcile_existing_install
+  check_and_update_binaries
   local old_panel_url pu
   old_panel_url=$(panel_tunnel_url || true)
   ensure_tunnel_service sui-panel-tunnel "${PANEL_PORT}" panel
@@ -2404,11 +2456,152 @@ latest_sui_version() {
     | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1
 }
 
-cmd_update_sui() {
-  need_root update-sui
-  load_state
-  reconcile_existing_install
-  local old_ver new_ver target backup ans sq
+version_gt() {
+  # version_gt A B — true only when dotted-numeric A is newer than B,
+  # so an installed-newer binary is never "updated" backwards.
+  python3 -c '
+import sys
+def parts(v):
+    out = [int(x) for x in v.split(".") if x.isdigit()]
+    return out + [0] * (3 - len(out))
+sys.exit(0 if parts(sys.argv[1]) > parts(sys.argv[2]) else 1)
+' "$1" "$2" 2>/dev/null
+}
+
+replace_binary() {
+  # replace_binary SRC DST — never cp over a running executable: Linux
+  # refuses that with ETXTBSY, which would leave the bad binary in
+  # place while rollback claimed success. Stage beside it and rename.
+  local tmp="${2}.replace.$$"
+  cp "$1" "${tmp}" && chmod +x "${tmp}" && mv -f "${tmp}" "$2"
+}
+
+confirm_sui_update() {
+  # confirm_sui_update OLD NEW MODE — a major jump, or an installed
+  # version that cannot be read (so a jump cannot be ruled out), needs
+  # a yes. An incidental check with no terminal skips it instead of
+  # consuming a script's stdin; explicit update-sui may be piped a yes.
+  local old="$1" new="$2" mode="$3" ans
+  if [ -n "${old}" ] && [ -n "${new}" ] \
+     && [ "$(sui_version_major "${new}")" = "$(sui_version_major "${old}")" ]; then
+    return 0
+  fi
+  echo "WARNING: this is a major-version jump (${old:-unknown} -> ${new:-unknown})."
+  echo "A new major version can reset the panel database on first start."
+  if [ "${mode}" = "best-effort" ] && [ ! -t 0 ]; then
+    echo "no terminal to confirm on; skipping the s-ui update (run update-sui to decide)"
+    return 1
+  fi
+  read -r -p "Update to ${new} anyway? [y/N] " ans || ans=""
+  case "${ans}" in y|Y) return 0 ;; *) return 1 ;; esac
+}
+
+tunnel_answers() {
+  # tunnel_answers URL KIND — the restarted tunnel must answer like its
+  # origin, not merely print a hostname: the VPN inbound root proves
+  # itself with 400/404/405, the hidden panel root with 404. Bounded
+  # retries, because a new quick-tunnel hostname can precede its edge.
+  local i code
+  for i in $(seq 1 15); do
+    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${1}/" 2>/dev/null || echo 000)
+    if [ "$2" = "vpn" ]; then vpn_healthy_code "${code}" && return 0
+    elif [ "${code}" = "404" ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+
+update_cloudflared_binary() {
+  # Verified cloudflared update with rollback. Returns 1 on any failure
+  # with the working binary in place; the caller decides whether that
+  # is fatal (explicit update-sui) or a warning (every other change).
+  # Only tunnels that were running are restarted, so panel-off and a
+  # deliberately stopped tunnel stay down. No state, secret, Worker or
+  # KV name is touched; a rotated tunnel hostname is synced to KV.
+  [ -x "${BIN}/cloudflared" ] || return 0
+  local old_ver info target sha backup
+  local vpn_was=0 panel_was=0 old_vpn="" old_panel="" healthy=1
+  old_ver=$(sui_version_of "$("${BIN}/cloudflared" --version 2>/dev/null | head -1)")
+  info=$(cloudflared_release_info "${CFD_VERSION_REQ:-}") || info=""
+  if [ -z "${info}" ]; then
+    echo "cloudflared update check unavailable (GitHub or its checksum); keeping ${old_ver:-the current binary}" >&2
+    return 1
+  fi
+  target="${info%%$'\t'*}"; sha="${info##*$'\t'}"
+  if [ "${old_ver}" = "${target}" ]; then
+    echo "cloudflared is already at version ${target}; no binary update."
+    return 0
+  fi
+  if [ -z "${CFD_VERSION_REQ:-}" ] && [ -n "${old_ver}" ] \
+     && ! version_gt "${target}" "${old_ver}"; then
+    echo "cloudflared ${old_ver} is newer than the latest release (${target}); no binary update."
+    return 0
+  fi
+  download_cloudflared "${target}" "${sha}" || return 1
+  backup="${BIN}/cloudflared.bak-$(date +%Y%m%d-%H%M%S)-$$"
+  cp "${BIN}/cloudflared" "${backup}" \
+    || { rm -f "${BIN}/cloudflared.new"; echo "could not back up cloudflared; update skipped" >&2; return 1; }
+  systemctl is-active --quiet sui-tunnel && vpn_was=1
+  systemctl is-active --quiet sui-panel-tunnel && panel_was=1
+  old_vpn=$(tunnel_url || true); old_panel=$(panel_tunnel_url || true)
+  mv "${BIN}/cloudflared.new" "${BIN}/cloudflared"
+  echo "cloudflared ${old_ver:-unknown} -> ${target} (backup: ${backup})"
+  if [ "${vpn_was}" = "1" ]; then
+    systemctl restart sui-tunnel >/dev/null 2>&1 || healthy=0
+    if [ "${healthy}" = "1" ]; then
+      { wait_url "${old_vpn}" && tunnel_answers "$(tunnel_url)" vpn; } || healthy=0
+    fi
+  fi
+  if [ "${healthy}" = "1" ] && [ "${panel_was}" = "1" ]; then
+    systemctl restart sui-panel-tunnel >/dev/null 2>&1 || healthy=0
+    if [ "${healthy}" = "1" ]; then
+      { wait_panel_url "${old_panel}" && tunnel_answers "$(panel_tunnel_url)" panel; } || healthy=0
+    fi
+  fi
+  if [ "${healthy}" != "1" ]; then
+    echo "ERROR: a tunnel did not come up healthy on cloudflared ${target}; rolling back" >&2
+    replace_binary "${backup}" "${BIN}/cloudflared" || echo "ERROR: cloudflared rollback could not restore ${backup}" >&2
+    old_vpn=$(tunnel_url || true); old_panel=$(panel_tunnel_url || true)
+    if [ "${vpn_was}" = "1" ]; then
+      systemctl restart sui-tunnel >/dev/null 2>&1 || true
+      wait_url "${old_vpn}" || echo "warning: VPN tunnel URL not ready yet after rollback"
+    fi
+    if [ "${panel_was}" = "1" ]; then
+      systemctl restart sui-panel-tunnel >/dev/null 2>&1 || true
+      wait_panel_url "${old_panel}" || echo "warning: panel tunnel URL not ready yet after rollback"
+    fi
+    [ -f "${DIR}/sync.py" ] && { python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"; }
+    return 1
+  fi
+  if [ "${vpn_was}" = "1" ] || [ "${panel_was}" = "1" ]; then
+    [ -f "${DIR}/sync.py" ] && { python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"; }
+    echo "tunnels restarted on the new cloudflared and synced; clients pick the new tunnel hostname up on their next subscription update."
+  fi
+  return 0
+}
+
+check_and_update_binaries() {
+  # The repository update policy, in code (docs/LEAKS_AND_UPDATES.md):
+  # every maintenance change checks s-ui and cloudflared and updates
+  # them when it is safe. Best effort by design — a failed check, a
+  # failed download or a rolled-back binary warns and the command the
+  # operator asked for continues with what was working. The s-ui half
+  # runs in a subshell because its strict path dies on failure.
+  echo "checking s-ui and cloudflared for updates..."
+  # Reconcile DB ports/units first, in the same subshell: deploy-worker,
+  # sync-now and the alerts commands do not, and updating against stale
+  # state ports could health-check the wrong port (rolling a good
+  # binary back) or restart a correct tunnel on every check.
+  ( reconcile_existing_install; update_sui_binary best-effort ) \
+    || echo "warning: s-ui update skipped or rolled back; the working install is unchanged"
+  update_cloudflared_binary \
+    || echo "warning: cloudflared update skipped or rolled back; the working install is unchanged"
+  return 0
+}
+
+update_sui_binary() {
+  local mode="${1:-strict}" old_ver new_ver target backup ans sq
+  [ -x "${BIN}/sui" ] || return 0
   # A stray process on the panel port would make the panel crash-loop
   # on restart; refuse before downloading anything, with the fix.
   if sq=$(panel_port_squatter); then
@@ -2419,6 +2612,8 @@ cmd_update_sui() {
   # Never re-install the same version: check first, download nothing,
   # restart nothing when already up to date.
   if [ -n "${SUI_VERSION:-}" ]; then
+    printf '%s' "${SUI_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+      || die "SUI_VERSION=${SUI_VERSION} is not a version like 1.6.8"
     target="${SUI_VERSION}"
     if [ "${old_ver}" = "${target}" ]; then
       echo "s-ui is already at version ${target} (pinned); no binary update."
@@ -2427,18 +2622,35 @@ cmd_update_sui() {
     fi
   else
     target=$(latest_sui_version)
+    if [ -z "${target}" ] && [ "${mode}" = "best-effort" ]; then
+      # An incidental check must not download a whole release just to
+      # learn its version; explicit update-sui still does.
+      echo "s-ui update check unavailable; keeping ${old_ver:-the current binary}" >&2
+      return 1
+    fi
     if [ -n "${target}" ] && [ "${old_ver}" = "${target}" ]; then
       echo "s-ui is already the latest version (${target}); no binary update."
       ensure_reconciled_tunnels
       return 0
     fi
+    if [ -n "${target}" ] && [ -n "${old_ver}" ] && ! version_gt "${target}" "${old_ver}"; then
+      echo "s-ui ${old_ver} is newer than the latest release (${target}); no binary update."
+      ensure_reconciled_tunnels
+      return 0
+    fi
     [ -n "${target}" ] && echo "latest: ${target}"
+  fi
+  # Confirm a known major jump before the snapshot and download, or
+  # every manual sync would re-download a release nobody approved.
+  if [ -z "${SUI_VERSION:-}" ] && [ -n "${target}" ]; then
+    confirm_sui_update "${old_ver}" "${target}" "${mode}" \
+      || { echo "aborted; current binary untouched"; return 0; }
   fi
   # The DB + state are snapshotted before the binary is touched, so a
   # bad new version can never take the clients and secrets with it.
   backup_before_change || die "pre-change backup failed; update aborted, current binary untouched"
   echo "fetching s-ui ${target:+${target} }from GitHub..."
-  download_sui || die "update failed; current binary untouched"
+  download_sui "${target}" || die "update failed; current binary untouched"
   new_ver=$(sui_version_of "$("${BIN}/sui.new" -v 2>/dev/null | head -1)")
   if [ -n "${new_ver}" ] && [ "${new_ver}" = "${old_ver}" ]; then
     rm -f "${BIN}/sui.new"
@@ -2446,18 +2658,17 @@ cmd_update_sui() {
     ensure_reconciled_tunnels
     return 0
   fi
-  # A major-version jump (1.x -> 2.x) can reset the panel database in
-  # the new binary's migration, so it always asks first — unless the
-  # version was pinned explicitly (then the operator chose it).
-  if [ -z "${SUI_VERSION:-}" ] && [ -n "${new_ver}" ] && [ -n "${old_ver}" ] \
-     && [ "$(sui_version_major "${new_ver}")" != "$(sui_version_major "${old_ver}")" ]; then
-    echo "WARNING: this is a major-version jump (${old_ver} -> ${new_ver})."
-    echo "A new major version can reset the panel database on first start."
-    echo "The DB + state were snapshotted to ${DIR}/backups/ first."
-    read -r -p "Update to ${new_ver} anyway? [y/N] " ans
-    case "${ans}" in y|Y) : ;; *) rm -f "${BIN}/sui.new"; echo "aborted; current binary untouched"; return 0 ;; esac
+  if [ -n "${target}" ] && [ "${new_ver}" != "${target}" ]; then
+    rm -f "${BIN}/sui.new"
+    die "downloaded s-ui reports ${new_ver:-no version}, expected ${target}; current binary untouched"
   fi
-  backup="${BIN}/sui.bak-$(date +%Y%m%d-%H%M)"
+  # Only an explicit update whose target was unknown until the download
+  # still needs the question here.
+  if [ -z "${SUI_VERSION:-}" ] && [ -z "${target}" ]; then
+    confirm_sui_update "${old_ver}" "${new_ver}" "${mode}" \
+      || { rm -f "${BIN}/sui.new"; echo "aborted; current binary untouched"; return 0; }
+  fi
+  backup="${BIN}/sui.bak-$(date +%Y%m%d-%H%M%S)-$$"
   if [ -x "${BIN}/sui" ]; then
     cp "${BIN}/sui" "${backup}" \
       || die "could not back up the current s-ui binary; update aborted, current binary untouched"
@@ -2471,7 +2682,8 @@ cmd_update_sui() {
   if ! systemctl restart sui-panel >/dev/null 2>&1 || ! wait_panel; then
     echo "ERROR: panel did not come up on the new s-ui; rolling back" >&2
     if [ -x "${backup}" ]; then
-      cp "${backup}" "${BIN}/sui" && chmod +x "${BIN}/sui"
+      replace_binary "${backup}" "${BIN}/sui" \
+        || die "panel did not come up and rollback could not restore ${backup}; restore it manually"
       systemctl restart sui-panel >/dev/null 2>&1 || true
       die "rolled back to the previous s-ui (${backup}); DB/state snapshot is in ${DIR}/backups/ if the new version touched the DB. Check: sudo bash install.sh status"
     fi
@@ -2479,14 +2691,26 @@ cmd_update_sui() {
   fi
   ensure_reconciled_tunnels
   echo "panel restarted on the new s-ui. If anything misbehaves, restore the backup:"
-  echo "  sudo cp ${backup} ${BIN}/sui && sudo systemctl restart sui-panel"
+  echo "  sudo systemctl stop sui-panel && sudo cp ${backup} ${BIN}/sui && sudo systemctl start sui-panel"
   echo "or pin a known version and re-run: SUI_VERSION=1.6.8 sudo bash install.sh update-sui"
   echo "then check: sudo bash install.sh status"
+}
+
+cmd_update_sui() {
+  # The name is kept for compatibility; it checks cloudflared too.
+  # Explicit, so a failure is loud — with the working binaries kept.
+  need_root update-sui
+  load_state
+  reconcile_existing_install
+  update_sui_binary strict
+  update_cloudflared_binary \
+    || die "cloudflared update failed; the working binary was kept or restored. Check: sudo bash install.sh status"
 }
 
 cmd_deploy_worker() {
   need_root deploy-worker
   load_state
+  check_and_update_binaries
   # Ship the current runtime scripts first, so a redeploy after a repo
   # update uploads the new worker.js (and sync/alerts match it), not
   # whatever was left in the install dir.
@@ -2500,12 +2724,31 @@ cmd_deploy_worker() {
 cmd_sync_now() {
   need_root sync-now
   load_state
+  # A manual sync is a maintenance change; the 60s timer calls sync.py
+  # directly and never upgrades a server unattended. --dry-run is
+  # read-only and checks nothing.
+  # Validate before any update: a typo must not restart tunnels and
+  # only then fail in argparse.
+  local a dry=0 skip=0
+  for a in "$@"; do
+    if [ "${skip}" = "1" ]; then skip=0; continue; fi
+    case "${a}" in
+      --dry-run) dry=1 ;;
+      --force) : ;;
+      --hostname) skip=1 ;;
+      --hostname=*) : ;;
+      *) die "unknown sync-now option: ${a} (use --dry-run, --force or --hostname HOST)" ;;
+    esac
+  done
+  [ "${skip}" = "0" ] || die "--hostname needs a value"
+  [ "${dry}" = "1" ] || check_and_update_binaries
   python3 "${DIR}/sync.py" "$@"
 }
 
 cmd_alerts_setup() {
   need_root alerts-setup
   load_state
+  check_and_update_binaries
   ship_runtime_scripts || die "bundle scripts not found next to install.sh"
   python3 "${DIR}/alerts.py" setup || return 1
   deploy_worker || die "worker deploy failed; server alerts are saved, external monitor is not active yet"
@@ -2528,6 +2771,7 @@ cmd_alerts_status() {
 cmd_alerts_off() {
   need_root alerts-off
   load_state
+  check_and_update_binaries
   python3 "${DIR}/alerts.py" off
   # Redeploy removes alert bindings and the cron trigger when Cloudflare
   # is configured; server alerts are already off either way.
@@ -2770,6 +3014,8 @@ cmd_restore() {
     systemctl enable --now sui-sync.path >/dev/null 2>&1 || true
     systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
     python3 "${DIR}/sync.py" || echo "sync will retry every 60s"
+    # A backup can carry old binaries; check them like any change.
+    check_and_update_binaries
     echo "restored ${DIR} from ${file}; services restarted."
     echo "check: sudo bash install.sh status"
   else
@@ -2874,7 +3120,7 @@ cmd_menu() {
     echo " 4) sync-now          Sync clients to the Worker now"
     echo " 5) deploy-worker     Re-upload worker.js to Cloudflare"
     echo " 6) change-subdomain  Change the workers.dev subdomain"
-    echo " 7) update-sui        Update s-ui to the newest release"
+    echo " 7) update-sui        Update s-ui + cloudflared to the newest releases"
     echo " 8) panel-on          Allow panel access from the internet"
     echo " 9) panel-off         Panel only via SSH forward"
     echo "10) backup            Back up ~/sui-vpn"
@@ -2927,7 +3173,7 @@ usage: bash install.sh <command>
   sync-now       sync clients to the Worker now [--dry-run to preview]
   deploy-worker  re-upload worker.js to Cloudflare
   change-subdomain [name]  replace the account's workers.dev subdomain
-  update-sui     replace s-ui with the newest GitHub release
+  update-sui     update s-ui + cloudflared (verified, with rollback)
   panel-on       allow panel access from the internet
   panel-off      panel reachable only via SSH forward
   backup         tarball of ~/sui-vpn (contains secrets)

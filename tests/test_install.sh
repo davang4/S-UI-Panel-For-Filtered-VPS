@@ -304,7 +304,7 @@ else
 fi
 
 # ---- menu + global links + destructive confirms ----
-for fn in cmd_menu cmd_help install_global_command remove_global_command cmd_uninstall cmd_change_subdomain sui_version_of sui_version_major latest_sui_version cmd_update_sui print_banner print_banner_compact cmd_version tar_bar_args list_backups backup_kind backup_date cmd_restore cmd_backup; do
+for fn in cmd_menu cmd_help install_global_command remove_global_command cmd_uninstall cmd_change_subdomain sui_version_of sui_version_major latest_sui_version version_gt replace_binary confirm_sui_update tunnel_answers cloudflared_release_info download_cloudflared update_cloudflared_binary check_and_update_binaries update_sui_binary cmd_update_sui print_banner print_banner_compact cmd_version tar_bar_args list_backups backup_kind backup_date cmd_restore cmd_backup; do
   extract_fn "${fn}" >> "${FN_TMP}"
 done
 FILTERSUI_VERSION="1.0.0"
@@ -681,40 +681,52 @@ grep -q 'getent passwd' "${REPO}/install.sh" && ! grep -q 'eval echo' "${REPO}/i
   [ "$(stat -c %a "${PANEL_UNIT}")" = "600" ] && [ -x "${BIN}/x" ] && [ "$("${BIN}/x")" = "hi" ]
 ) && ok "umask 077: 600 units, executable binaries" || bad "umask 077 effects"
 
-# cloudflared: .new + parsed hash + atomic swap; existing untouched.
+# cloudflared: verified release only — API digest or exact release-notes
+# line, checksum mismatch fatal, unverified never installed.
 BIN="${TMP}/cfd-bin"; mkdir -p "${BIN}"
-CFD_VERSION="0.0.0"; CFD_URL="https://example.invalid/cloudflared-linux-amd64"
-CFD_SHA_URL="${CFD_URL}.sha256"; CFD_MODE="good"
+CFD_VERSION_REQ=""; CFD_API_MODE="digest"
+CFD_NEW_BODY='#!/bin/sh
+echo "cloudflared version 2026.12.1 (built example)"
+'
+CFD_SHA=$(printf '%s' "${CFD_NEW_BODY}" | sha256sum | awk '{print $1}')
 curl() {
   local out="" url="${@: -1}" prev=""
   local a; for a in "$@"; do [ "${prev}" = "-o" ] && out="${a}"; prev="${a}"; done
   case "${url}" in
-    *.sha256)
-      [ "${CFD_MODE}" = "nosidecar" ] && return 1
-      if [ "${CFD_MODE}" = "mismatch" ]; then
-        printf '%064d  cloudflared-linux-amd64\n' 0 > "${out}"
-      else
-        printf '%s  cloudflared-linux-amd64\n' \
-          "$(sha256sum "${BIN}/cloudflared.new" | awk '{print $1}')" > "${out}"
-      fi ;;
-    *) printf '#!/bin/sh\necho new-cfd\n' > "${out}" ;;
+    *api.github.com/repos/cloudflare/cloudflared*)
+      case "${CFD_API_MODE}" in
+        digest) printf '{"tag_name":"2026.12.1","assets":[{"name":"cloudflared-linux-amd64.deb","digest":"sha256:%064d"},{"name":"cloudflared-linux-amd64","digest":"sha256:%s"}],"body":""}' 0 "${CFD_SHA}" ;;
+        body) printf '{"tag_name":"2026.12.1","assets":[],"body":"cloudflared-linux-amd64.deb: %064d\\ncloudflared-linux-amd64: %s\\n"}' 0 "${CFD_SHA}" ;;
+        nosha) printf '{"tag_name":"2026.12.1","assets":[],"body":"no checksums here"}' ;;
+        down) return 1 ;;
+      esac ;;
+    *releases/download/*) printf '%s' "${CFD_NEW_BODY}" > "${out}" ;;
+    *) printf '404' ;;
   esac
 }
-printf '#!/bin/sh\necho old-cfd\n' > "${BIN}/cloudflared"; chmod +x "${BIN}/cloudflared"
-CFD_MODE="mismatch"
-download_cloudflared >/dev/null 2>&1 && bad "checksum mismatch accepted" \
-  || ok "cloudflared checksum mismatch is fatal"
-[ "$("${BIN}/cloudflared")" = "old-cfd" ] && [ ! -e "${BIN}/cloudflared.new" ] \
+[ "$(cloudflared_release_info)" = "$(printf '2026.12.1\t%s' "${CFD_SHA}")" ] \
+  && ok "cloudflared release: exact asset digest" || bad "cloudflared digest"
+CFD_API_MODE="body"
+[ "$(cloudflared_release_info)" = "$(printf '2026.12.1\t%s' "${CFD_SHA}")" ] \
+  && ok "cloudflared release: exact notes checksum, not the .deb" || bad "cloudflared notes sha"
+CFD_API_MODE="nosha"
+[ -z "$(cloudflared_release_info)" ] && ok "no checksum, no release info" || bad "unverified release accepted"
+CFD_API_MODE="digest"
+printf '#!/bin/sh\necho "cloudflared version 2026.11.2"\n' > "${BIN}/cloudflared"; chmod +x "${BIN}/cloudflared"
+download_cloudflared 2026.12.1 "$(printf '%064d' 0)" >/dev/null 2>&1 \
+  && bad "checksum mismatch accepted" || ok "cloudflared checksum mismatch is fatal"
+[ ! -e "${BIN}/cloudflared.new" ] && "${BIN}/cloudflared" --version | grep -q 2026.11.2 \
   && ok "mismatch deletes download, existing binary untouched" || bad "mismatch side effects"
-CFD_MODE="good"
-out=$(download_cloudflared 2>&1)
-check "sidecar hash parsed despite a different filename" "${out}" "checksum OK"
-[ "$("${BIN}/cloudflared")" = "new-cfd" ] && [ -x "${BIN}/cloudflared" ] \
-  && ok "verified cloudflared swapped in executable" || bad "cloudflared swap"
-CFD_MODE="nosidecar"
-out=$(download_cloudflared 2>&1); code=$?
-[ "${code}" = "0" ] && ok "missing sidecar stays a warning" || bad "missing sidecar"
-check "missing sidecar warns" "${out}" "checksum file unavailable"
+download_cloudflared 2026.12.1 "" >/dev/null 2>&1 \
+  && bad "missing checksum accepted" || ok "missing checksum refused, not a warning"
+out=$(download_cloudflared 2026.12.1 "${CFD_SHA}" 2>&1)
+check "verified cloudflared downloads to .new" "${out}" "checksum OK"
+[ -x "${BIN}/cloudflared.new" ] && "${BIN}/cloudflared" --version | grep -q 2026.11.2 \
+  && ok "download alone swaps nothing" || bad "download swapped early"
+rm -f "${BIN}/cloudflared.new"
+version_gt 2026.12.1 2026.11.2 && ! version_gt 2026.11.2 2026.12.1 \
+  && ! version_gt 1.7.0 1.7.0 && version_gt 1.10.0 1.9.9 \
+  && ok "version compare is numeric, never backwards" || bad "version_gt"
 
 # Restore: the real auto pre-change layout, over an existing install.
 AU_HOME="${TMP}/auto-home"; DIR="${AU_HOME}/sui-vpn"; TARGET_HOME="${AU_HOME}"
