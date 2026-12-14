@@ -11,6 +11,7 @@ bash tests/test_install.sh    # installer: health check, pre-change backup, path
 bash tests/test_reconcile.sh  # existing DB ports, stale origin, reboot units
 bash tests/test_preserve.sh   # subscription addresses never change silently
 bash tests/test_updates.sh    # update policy: verified, rollback, change paths
+bash tests/test_self_update.sh # exact-commit self-update, safe tar, rollback
 python3 tests/test_watchdog.py # watchdog recovery, cooldown, calm healthy run
 python3 tests/test_alerts.py
 python3 tests/test_sui_setup.py
@@ -115,3 +116,14 @@ Add a test before changing the behaviour it covers.
   check wired into maintenance changes only. `test_worker.mjs` also
   covers the leak guards: sniff/DNS hijack order, IPv4-only, global
   panel leaks dropped, named rules kept, unsafe panel DNS refused.
+
+- `test_self_update.sh` — local GitHub/Cloudflare/tar stubs and real
+  installer subprocesses: successful exact-SHA update with panel-off and
+  state preserved and no traffic restart, `--check`, equal/downgrade/
+  declined, rate limit, bad SHA, corrupt/symlink/traversal/device/
+  duplicate/wrong-top/bomb tar, bad syntax/JSON/manifests/contract,
+  activating oneshot drain, stray clone, pins, journal recovery after a
+  kill and a TERM, failed timer resume, the shared maintenance lock,
+  declared future and dropped files, masked units, stored-identity
+  Worker deploy/failure/rollback with argv and output redaction,
+  already-latest and stopped-panel binaries, menu exec, and no timer.

@@ -15,7 +15,7 @@ extract_fn() {
     on { print } on && /^}$/ { exit }' "${REPO}/install.sh"
 }
 FN="${TMP}/fns.sh"; : > "${FN}"
-for fn in die sui_version_of sui_version_major latest_sui_version version_gt \
+for fn in die http_code acquire_maintenance_lock release_maintenance_lock _upgrade_mark sync_or_defer sui_version_of sui_version_major latest_sui_version version_gt \
           replace_binary confirm_sui_update tunnel_answers cloudflared_release_info download_cloudflared \
           update_cloudflared_binary check_and_update_binaries \
           update_sui_binary _url_from_log tunnel_url panel_tunnel_url \
@@ -34,6 +34,14 @@ printf 'import pathlib\npathlib.Path(__file__).with_name("synced").write_text("1
 printf 'Requesting new quick Tunnel\nhttps://old-vpn.trycloudflare.com\n' > "${TLOG}"
 printf 'Requesting new quick Tunnel\nhttps://old-panel.trycloudflare.com\n' > "${PTLOG}"
 sleep() { :; }
+
+curl_stub_url() {
+  # The installer sends sensitive URLs as curl stdin config, never argv.
+  case " $* " in
+    *" -K - "*) sed -n 's/^url = "\(.*\)"$/\1/p' ;;
+    *) local a url=""; for a in "$@"; do case "${a}" in http://*|https://*) url="${a}" ;; esac; done; printf '%s' "${url}" ;;
+  esac
+}
 panel_port_squatter() { return 1; }
 ensure_reconciled_tunnels() { :; }
 reconcile_existing_install() { echo reconciled >> "${TMP}/calls"; }
@@ -62,7 +70,7 @@ systemctl() {
   esac
 }
 curl() {
-  local out="" url="${@: -1}" prev="" a
+  local out="" prev="" url a; url=$(curl_stub_url "$@")
   for a in "$@"; do [ "${prev}" = "-o" ] && out="${a}"; prev="${a}"; done
   case "${url}" in
     *api.github.com/repos/cloudflare/*)
@@ -132,7 +140,8 @@ bodies = {}
 for m in re.finditer(r"^(\w+)\(\) \{\n(.*?)^\}", src, re.M | re.S):
     bodies[m.group(1)] = m.group(2)
 for fn in ("cmd_install", "cmd_deploy_worker", "cmd_sync_now", "cmd_alerts_setup",
-           "cmd_alerts_off", "cmd_panel_on", "cmd_change_subdomain", "cmd_restore"):
+           "cmd_alerts_off", "cmd_panel_on", "cmd_change_subdomain", "cmd_restore",
+           "cmd_upgrade_apply_v1"):
     assert "check_and_update_binaries" in bodies[fn], fn
 assert "update_cloudflared_binary" in bodies["cmd_update_sui"]
 assert "--dry-run" in bodies["cmd_sync_now"]

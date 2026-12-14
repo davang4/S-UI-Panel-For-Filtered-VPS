@@ -33,7 +33,13 @@ CFD_VERSION_REQ="${CFD_VERSION:-}"
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.5.0"
+FILTERSUI_VERSION="1.6.0"
+# filtersui-upgrade-contract: v1
+# Self-update source is fixed in code, never operator input. This repo
+# has no dependable tags/releases yet, so main is the practical published
+# line; an update still requires a strictly higher FILTERSUI_VERSION and
+# downloads only the exact commit first resolved from the GitHub API.
+SELF_UPDATE_REPO="davang4/S-UI-Panel-For-Filtered-VPS"
 if [ -n "${SUI_VERSION:-}" ]; then
   SUI_URL="https://github.com/alireza0/s-ui/releases/download/v${SUI_VERSION}/s-ui-linux-amd64.tar.gz"
 else
@@ -90,25 +96,77 @@ DBFILE="${DIR}/db/s-ui.db"
 # ~/sui-vpn/install.sh), $0 points at the link, not the real script.
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BUNDLE_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
-PANEL_UNIT="/etc/systemd/system/sui-panel.service"
-TUN_UNIT="/etc/systemd/system/sui-tunnel.service"
-PANEL_TUN_UNIT="/etc/systemd/system/sui-panel-tunnel.service"
-SYNC_UNIT="/etc/systemd/system/sui-sync.service"
-TIMER_UNIT="/etc/systemd/system/sui-sync.timer"
-PATH_UNIT="/etc/systemd/system/sui-sync.path"
-WATCHDOG_UNIT="/etc/systemd/system/sui-watchdog.service"
-WATCHDOG_TIMER_UNIT="/etc/systemd/system/sui-watchdog.timer"
+SYSTEMD_DIR="${SUI_SYSTEMD_DIR:-/etc/systemd/system}"
+PANEL_UNIT="${SYSTEMD_DIR}/sui-panel.service"
+TUN_UNIT="${SYSTEMD_DIR}/sui-tunnel.service"
+PANEL_TUN_UNIT="${SYSTEMD_DIR}/sui-panel-tunnel.service"
+SYNC_UNIT="${SYSTEMD_DIR}/sui-sync.service"
+TIMER_UNIT="${SYSTEMD_DIR}/sui-sync.timer"
+PATH_UNIT="${SYSTEMD_DIR}/sui-sync.path"
+WATCHDOG_UNIT="${SYSTEMD_DIR}/sui-watchdog.service"
+WATCHDOG_TIMER_UNIT="${SYSTEMD_DIR}/sui-watchdog.timer"
 # Our own logrotate config, for our two tunnel logs only. Overridable
 # only so tests never touch /etc.
 LOGROTATE_FILE="${SUI_LOGROTATE_FILE:-/etc/logrotate.d/sui-vpn}"
 # Overridable only so tests can prove running-process inspection without
-# touching a real process.
+# touching a real process. The SUI_* path overrides above (links, systemd
+# dir, logrotate, proc root) are test seams for root-run local tests, not
+# operator configuration: root can already write those places, they grant
+# no privilege, and a self-update still refuses any script but the
+# installed one and any undeclared path.
 PROC_ROOT="${SUI_PROC_ROOT:-/proc}"
+MAINTENANCE_LOCK="${TARGET_HOME}/.sui-vpn-maintenance.lock"
+MAINTENANCE_LOCK_HELD=0
+UPGRADE_APPLY=0
+UPGRADE_STATUS_FILE=""
 DB_PANEL_PORT=0
 DB_SUB_PORT=0
 DB_IN_PORT=0
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+http_code() {
+  # http_code URL [TIMEOUT] — the URL may carry the secret panel path, a
+  # tunnel hostname or a subscription secret, so it goes to curl as stdin
+  # config, never argv. Exactly one three-digit code: curl -w already
+  # prints 000 on failure, so nothing is appended to it.
+  local code
+  case "$1" in *'"'*|*'\'*|*[[:cntrl:]]*) echo 000; return 0 ;; esac
+  code=$(printf 'url = "%s"\n' "$1" \
+    | curl -K - -s --max-time "${2:-5}" -o /dev/null -w '%{http_code}' 2>/dev/null) || true
+  case "${code}" in [0-9][0-9][0-9]) echo "${code}" ;; *) echo 000 ;; esac
+}
+
+acquire_maintenance_lock() {
+  # acquire_maintenance_lock [shared] — one lock for every mutating
+  # command, so an install, restore, sync-now or self-update can never
+  # interleave with another. It lives beside (not inside) the install
+  # dir, so a fresh install or a restore onto a bare server creates no
+  # fake install and uninstall can remove the tree while holding it.
+  # --check takes it shared: refused while an update runs, blocking no
+  # other check. The menu releases it after each action; a direct
+  # command's exit does. The internal upgrade apply is the lock-holding
+  # parent's child and never asks again.
+  [ "${MAINTENANCE_LOCK_HELD:-0}" = "1" ] && return 0
+  command -v flock >/dev/null 2>&1 || die "flock is required (util-linux)"
+  local lock="${MAINTENANCE_LOCK:-$(dirname "${DIR}")/.sui-vpn-maintenance.lock}"
+  mkdir -p "$(dirname "${lock}")" || die "could not create the maintenance lock directory"
+  exec 9>"${lock}" || die "could not open the maintenance lock"
+  chmod 600 "${lock}" 2>/dev/null || true
+  if [ "${1:-}" = "shared" ]; then
+    flock -s -n 9 || { exec 9>&-; die "a filtersui maintenance command is running; try again when it finishes. Nothing was changed."; }
+  else
+    flock -n 9 || { exec 9>&-; die "another filtersui maintenance command is running; try again when it finishes. Nothing was changed."; }
+  fi
+  MAINTENANCE_LOCK_HELD=1
+}
+
+release_maintenance_lock() {
+  [ "${MAINTENANCE_LOCK_HELD:-0}" = "1" ] || return 0
+  flock -u 9 2>/dev/null || true
+  exec 9>&-
+  MAINTENANCE_LOCK_HELD=0
+}
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -656,22 +714,103 @@ PYEOF
   return 0
 }
 
+runtime_files_list() {
+  # runtime_files_list DIR — validated top-level runtime manifest, one
+  # name per line. Old bundles without a manifest get the known list.
+  # The manifest is the upgrade contract for files added later: names
+  # only, never paths, state, databases or arbitrary extensions.
+  python3 - "$1" <<'PYEOF'
+import os, re, sys
+core = ["install.sh", "sync.py", "sui_setup.py", "watchdog.py", "alerts.py",
+        "doctor.py", "worker.js", "tar-progress.sh"]
+# State, secrets and live bookkeeping are never runtime code, whatever a
+# future manifest claims.
+reserved = {"alerts.json", "sync-state.json", "watchdog-state.json",
+            "state.env", "sync.lock", "tunnel.log", "panel-tunnel.log",
+            "worker-meta.json", ".self-update-journal.json",
+            ".sui-vpn-maintenance.lock"}
+path = os.path.join(sys.argv[1], "filtersui-runtime-files.txt")
+if not os.path.exists(path):
+    print("\n".join(core)); raise SystemExit(0)
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+except Exception:
+    raise SystemExit(1)
+files = [x.strip() for x in lines if x.strip()]
+if (len(files) > 64 or len(set(files)) != len(files)
+        or not set(core + ["filtersui-runtime-files.txt",
+                           "filtersui-external-paths.txt"]) <= set(files)
+        or reserved & set(files)
+        or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py|js|txt|json)", x)
+               for x in files)):
+    raise SystemExit(1)
+print("\n".join(files))
+PYEOF
+}
+
+external_paths_list() {
+  # external_paths_list DIR — validated "kind name" lines for every path
+  # outside the install dir that the v1 upgrade apply may touch. Names
+  # are abstract (a sui-* unit, the logrotate config, the two global
+  # links, a sui-* drop-in), never filesystem paths, so the old code can
+  # snapshot the union of the old and new declarations before the new
+  # code runs. This is a repository contract, not a sandbox: apply runs
+  # as root and must simply never write an undeclared external path.
+  python3 - "$1" <<'PYEOF'
+import os, re, sys
+path = os.path.join(sys.argv[1], "filtersui-external-paths.txt")
+core = {("unit", "sui-panel.service"), ("unit", "sui-tunnel.service"),
+        ("unit", "sui-panel-tunnel.service"), ("oneshot", "sui-sync.service"),
+        ("timer", "sui-sync.timer"), ("path", "sui-sync.path"),
+        ("oneshot", "sui-watchdog.service"), ("timer", "sui-watchdog.timer"),
+        ("logrotate", "sui-vpn"), ("link", "sui-vpn"), ("link", "filtersui")}
+try:
+    lines = [x.split() for x in open(path, encoding="utf-8").read().splitlines()
+             if x.strip()]
+except Exception:
+    raise SystemExit(1)
+unit = r"sui-[a-z0-9][a-z0-9-]*"
+patterns = {"unit": unit + r"\.service", "oneshot": unit + r"\.service",
+            "timer": unit + r"\.timer", "path": unit + r"\.path",
+            "dropin": unit + r"\.(?:service|timer|path)\.d/[A-Za-z0-9][A-Za-z0-9._-]*\.conf",
+            "logrotate": r"sui-vpn", "link": r"sui-vpn|filtersui"}
+items = []
+for line in lines:
+    if len(line) != 2 or line[0] not in patterns or not re.fullmatch(patterns[line[0]], line[1]):
+        raise SystemExit(1)
+    items.append(tuple(line))
+names = [name for kind, name in items if kind != "link"]
+if (len(items) > 64 or len(set(items)) != len(items) or not core <= set(items)
+        or len(set(names)) != len(names)):
+    raise SystemExit(1)
+for kind, name in items:
+    print(kind, name)
+PYEOF
+}
+
+atomic_copy() {
+  # atomic_copy SRC DST — a timer can never read a half-copied script.
+  local tmp="${2}.new.$$"
+  cp "$1" "${tmp}" && mv -f "${tmp}" "$2" || { rm -f "${tmp}"; return 1; }
+}
+
 ship_runtime_scripts() {
   # Run from the install dir itself (sudo sui-vpn ...), the bundle IS
-  # the destination: cp would refuse "same file", so just prove the
-  # scripts are there. Otherwise copy the bundle's current ones in.
-  if [ "${BUNDLE_DIR}" != "${DIR}" ]; then
-    cp "${BUNDLE_DIR}/sync.py" "${BUNDLE_DIR}/sui_setup.py" \
-       "${BUNDLE_DIR}/watchdog.py" "${BUNDLE_DIR}/alerts.py" "${BUNDLE_DIR}/doctor.py" \
-       "${BUNDLE_DIR}/worker.js" "${BUNDLE_DIR}/tar-progress.sh" "${DIR}/" 2>/dev/null || return 1
-  else
-    local f
-    for f in sync.py sui_setup.py watchdog.py alerts.py doctor.py worker.js tar-progress.sh; do
-      [ -f "${DIR}/${f}" ] || return 1
-    done
-  fi
-  chmod 700 "${DIR}/sync.py" "${DIR}/sui_setup.py" "${DIR}/watchdog.py" "${DIR}/alerts.py" \
-            "${DIR}/doctor.py" "${DIR}/tar-progress.sh"
+  # the destination, so just prove the scripts are there. Otherwise
+  # atomically copy the manifest's runtime files (install.sh itself is
+  # install_global_command's job).
+  local files f
+  files=$(runtime_files_list "${BUNDLE_DIR}") || return 1
+  while IFS= read -r f; do
+    [ "${f}" = "install.sh" ] && continue
+    [ -f "${BUNDLE_DIR}/${f}" ] || return 1
+    if [ "${BUNDLE_DIR}" != "${DIR}" ]; then
+      atomic_copy "${BUNDLE_DIR}/${f}" "${DIR}/${f}" || return 1
+    fi
+    case "${f}" in *.py|*.sh) chmod 700 "${DIR}/${f}" ;; *) chmod 600 "${DIR}/${f}" ;; esac
+  done <<EOF
+${files}
+EOF
 }
 
 unit_file_state() {
@@ -716,7 +855,10 @@ ensure_tunnel_service() {
     elif [ -z "${origin}" ]; then
       echo "warning: could not inspect the running ${label} tunnel origin; leaving it running"
     fi
-    systemctl enable "${service}" >/dev/null 2>&1 || true
+    # A self-update preserves the operator's enable state exactly: an
+    # active-but-disabled tunnel is not quietly enabled by an update.
+    [ "${UPGRADE_APPLY:-0}" = "1" ] \
+      || systemctl enable "${service}" >/dev/null 2>&1 || true
   elif [ "${mode}" = "stale-only" ]; then
     # Update paths fix a proven stale running tunnel; they do not
     # resurrect a tunnel the operator deliberately stopped.
@@ -740,9 +882,9 @@ fix_db_bindings() {
   [ -f "${DBFILE}" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
   local status=0
-  python3 - "${DBFILE}" "${PANEL_BASE_PATH:-}" <<'PYEOF' || status=$?
-import sqlite3, sys
-db, web_path = sys.argv[1], sys.argv[2]
+  FILTERSUI_WEB_PATH="${PANEL_BASE_PATH:-}" python3 - "${DBFILE}" <<'PYEOF' || status=$?
+import os, sqlite3, sys
+db, web_path = sys.argv[1], os.environ.get("FILTERSUI_WEB_PATH", "")
 def text(value):
     # s-ui stores JSON columns as SQLite BLOBs; TEXT elsewhere. Bytes
     # must be valid UTF-8, anything else stays invalid.
@@ -790,14 +932,18 @@ reconcile_existing_install() {
   # Restore/update path: DB ports -> state -> units, in that order.
   # Bindings are fixed even when the DB carries no ports to adopt.
   local had_ports=1
+  RECONCILE_WROTE_UNITS=0
   load_db_ports || had_ports=0
   fix_db_bindings
   [ "${had_ports}" = "1" ] || return 0
   set_state PANEL_PORT "${PANEL_PORT}"
   set_state SUB_PORT "${SUB_PORT}"
   set_state IN_PORT "${IN_PORT}"
-  ship_runtime_scripts \
-    || echo "warning: current runtime scripts could not be shipped; keeping the installed scripts (write_units will withhold log rotation and oneshot caps if they are old)" >&2
+  # A self-update apply already shipped hard, before this; do it once.
+  if [ "${UPGRADE_APPLY:-0}" != "1" ] && ! ship_runtime_scripts; then
+    echo "warning: current runtime scripts could not be shipped; keeping the installed scripts (write_units will withhold log rotation and oneshot caps if they are old)" >&2
+  fi
+  RECONCILE_WROTE_UNITS=1
   write_units
 }
 
@@ -825,9 +971,10 @@ init_panel_db() {
     || die "s-ui admin init failed"
   # Bind panel + built-in sub server to localhost only, and move the panel
   # under the secret base path (s-ui setting key: webPath, default /app/).
-  python3 - "${DBFILE}" "${PANEL_PORT}" "${SUB_PORT}" "${PANEL_BASE_PATH}" <<'PYEOF' || die "failed to set localhost bindings in s-ui DB"
-import sqlite3, sys
-db, web_port, sub_port, web_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  FILTERSUI_WEB_PATH="${PANEL_BASE_PATH}" python3 - "${DBFILE}" "${PANEL_PORT}" "${SUB_PORT}" <<'PYEOF' || die "failed to set localhost bindings in s-ui DB"
+import os, sqlite3, sys
+db, web_port, sub_port = sys.argv[1], sys.argv[2], sys.argv[3]
+web_path = os.environ["FILTERSUI_WEB_PATH"]
 con = sqlite3.connect(db)
 for k, v in (("webListen", "127.0.0.1"), ("subListen", "127.0.0.1"),
              ("webPort", web_port), ("subPort", sub_port),
@@ -880,10 +1027,12 @@ write_logrotate() {
   # su root root because the install directory and logs are root-owned
   # (often under a mode-700 home), which logrotate would otherwise skip
   # as insecure. Mode 600: root's logrotate reads it, and the two paths
-  # can name a home directory nobody else needs. Best effort: no logrotate, or
-  # no directory to write in, must never fail an install -- the config
-  # is simply inert until logrotate exists, and doctor says so.
-  mkdir -p "$(dirname "${LOGROTATE_FILE}")" 2>/dev/null || return 0
+  # can name a home directory nobody else needs. The status is exact;
+  # write_units decides: best effort on an ordinary install (the config
+  # is inert until logrotate exists, and doctor says so), a hard failure
+  # in a self-update apply, which must never claim a fake success.
+  mkdir -p "$(dirname "${LOGROTATE_FILE}")" 2>/dev/null || return 1
+  local tmp="${LOGROTATE_FILE}.new.$$"
   printf '%s\n' \
     "\"${TLOG}\" \"${PTLOG}\" {" \
     "    su root root" \
@@ -893,9 +1042,35 @@ write_logrotate() {
     "    missingok" \
     "    notifempty" \
     "    nocompress" \
-    "}" > "${LOGROTATE_FILE}" 2>/dev/null || return 0
-  chmod 600 "${LOGROTATE_FILE}" 2>/dev/null || true
+    "}" > "${tmp}" 2>/dev/null || { rm -f "${tmp}"; return 1; }
+  chmod 600 "${tmp}" 2>/dev/null || { rm -f "${tmp}"; return 1; }
+  mv -f "${tmp}" "${LOGROTATE_FILE}" 2>/dev/null || { rm -f "${tmp}"; return 1; }
   return 0
+}
+
+write_unit_file() {
+  # write_unit_file PATH < unit text — one atomic replace, exact status.
+  # A masked unit (symlink to /dev/null) stays masked: an atomic rename
+  # over it would silently unmask panel-off, so its text is discarded.
+  # Any other symlink or a directory is refused, never followed.
+  local path="$1" tmp
+  if [ -L "${path}" ]; then
+    cat >/dev/null
+    [ "$(readlink "${path}")" = "/dev/null" ] && return 0
+    echo "ERROR: refusing to write a unit through a symlink: ${path}" >&2
+    return 1
+  fi
+  if [ -d "${path}" ]; then
+    cat >/dev/null
+    echo "ERROR: unit path is a directory: ${path}" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "${path}")" || { cat >/dev/null; return 1; }
+  tmp="${path}.new.$$"
+  rm -f "${tmp}"
+  cat > "${tmp}" || { rm -f "${tmp}"; return 1; }
+  chmod 600 "${tmp}" || { rm -f "${tmp}"; return 1; }
+  mv -f "${tmp}" "${path}" || { rm -f "${tmp}"; return 1; }
 }
 
 write_units() {
@@ -905,7 +1080,7 @@ write_units() {
     sync_caps=$'MemoryMax=256M\nMemorySwapMax=128M\nTasksMax=64'
     watchdog_caps=$'MemoryMax=384M\nMemorySwapMax=192M\nTasksMax=64'
   fi
-  cat > "${PANEL_UNIT}" <<EOF
+  write_unit_file "${PANEL_UNIT}" <<EOF || return 1
 [Unit]
 Description=s-ui panel (sui-vpn, localhost only)
 After=network-online.target
@@ -922,7 +1097,7 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  cat > "${TUN_UNIT}" <<EOF
+  write_unit_file "${TUN_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn Cloudflare quick tunnel
 After=network-online.target sui-panel.service
@@ -938,7 +1113,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
-  cat > "${PANEL_TUN_UNIT}" <<EOF
+  write_unit_file "${PANEL_TUN_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn panel Cloudflare quick tunnel
 After=network-online.target sui-panel.service
@@ -954,7 +1129,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
-  cat > "${SYNC_UNIT}" <<EOF
+  write_unit_file "${SYNC_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn sync clients to Workers KV
 After=network-online.target sui-tunnel.service
@@ -976,7 +1151,7 @@ TimeoutStartSec=180
 # move its whole excess into swap. Caps appear only with current scripts.
 ${sync_caps}
 EOF
-  cat > "${TIMER_UNIT}" <<EOF
+  write_unit_file "${TIMER_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn sync timer (every 60s, writes only on change)
 
@@ -988,7 +1163,7 @@ Unit=sui-sync.service
 [Install]
 WantedBy=timers.target
 EOF
-  cat > "${PATH_UNIT}" <<EOF
+  write_unit_file "${PATH_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn sync on tunnel URL change (quick tunnels get a new
 hostname on every restart; waiting for the 60s timer would leave the
@@ -1003,7 +1178,7 @@ Unit=sui-sync.service
 WantedBy=multi-user.target
 EOF
   if [ -f "${DIR}/watchdog.py" ]; then
-    cat > "${WATCHDOG_UNIT}" <<EOF
+    write_unit_file "${WATCHDOG_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn lightweight quick-tunnel watchdog
 After=network-online.target sui-panel.service
@@ -1041,7 +1216,7 @@ ${watchdog_caps}
 NoNewPrivileges=true
 PrivateTmp=true
 EOF
-    cat > "${WATCHDOG_TIMER_UNIT}" <<EOF
+    write_unit_file "${WATCHDOG_TIMER_UNIT}" <<EOF || return 1
 [Unit]
 Description=sui-vpn tunnel watchdog timer (every 2 minutes)
 
@@ -1057,26 +1232,34 @@ WantedBy=timers.target
 EOF
   fi
   if [ "${runtime_current}" = "1" ]; then
-    write_logrotate
+    if ! write_logrotate; then
+      [ "${UPGRADE_APPLY:-0}" = "1" ] && return 1
+      echo "warning: logrotate config could not be written; tunnel logs are not rotated" >&2
+    fi
   else
     # An old restored/partial tree: remove our rotation config rather
     # than rotate logs its sync cannot recover from, and say so.
     rm -f "${LOGROTATE_FILE}" 2>/dev/null || true
     echo "warning: installed sync/watchdog are not current; log rotation and oneshot caps withheld until a full install/update ships them" >&2
   fi
-  systemctl daemon-reload
+  systemctl daemon-reload >/dev/null 2>&1 || return 1
 }
 
 backup_before_change() {
   # Snapshot the s-ui DB + state.env (+ sync/alert state) before a change
-  # that could touch them (update-sui, reinstall). No-op on a fresh
-  # install (nothing to back up). Keeps the last 5 snapshots, mode 600.
-  # Same caveat as `backup`: a live SQLite copy, taken while the panel
-  # runs — good enough to restore from, like the manual backup.
+  # that could touch them (update-sui, reinstall, self-update). No-op on
+  # a fresh install. Keeps the last 5, mode 600. The DB goes through
+  # SQLite's online backup API into a private staging tree, so a live
+  # WAL panel yields one consistent database (committed WAL pages
+  # included), never a torn file copy; the other small files are copied
+  # beside it and the tar is made from staging only. This is the manual
+  # recovery snapshot: automatic self-update rollback restores code and
+  # units, and deliberately does not blindly restore this DB/state over
+  # a live install.
   # $1 (restore only) is a snapshot that must survive pruning: it is
   # the file about to be restored, and the oldest of five would
   # otherwise be deleted by the very snapshot taken to protect it.
-  local files=() stamp dest keep="${1:-}"
+  local files=() stamp dest keep="${1:-}" staging f
   [ -f "${DBFILE}" ] && files+=(db/s-ui.db)
   [ -f "${STATE}" ] && files+=(state.env)
   [ -f "${DIR}/sync-state.json" ] && files+=(sync-state.json)
@@ -1090,11 +1273,32 @@ backup_before_change() {
   # Never overwrite a snapshot from the same second (e.g. the very
   # file a restore is about to read).
   [ -e "${dest}" ] && dest="${DIR}/backups/pre-change-${stamp}-$$.tar.gz"
+  staging=$(mktemp -d "${DIR}/backups/.staging.XXXXXX") || return 1
+  chmod 700 "${staging}"
+  for f in "${files[@]}"; do
+    mkdir -p "${staging}/$(dirname "${f}")" || { rm -rf "${staging}"; return 1; }
+    if [ "${f}" = "db/s-ui.db" ]; then
+      python3 - "${DBFILE}" "${staging}/${f}" <<'PYEOF' || { rm -rf "${staging}"; echo "pre-change backup failed (SQLite online backup)" >&2; return 1; }
+import sqlite3, sys
+src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+    raise SystemExit(1)
+dst.close(); src.close()
+PYEOF
+    else
+      cp "${DIR}/${f}" "${staging}/${f}" || { rm -rf "${staging}"; return 1; }
+    fi
+    chmod 600 "${staging}/${f}" || { rm -rf "${staging}"; return 1; }
+  done
   # Failure is the caller's to abort on: a change whose snapshot failed
   # must not proceed as if it were protected.
-  tar czf "${dest}" -C "${DIR}" "${files[@]}" 2>/dev/null \
-    || { rm -f "${dest}"; echo "pre-change backup failed" >&2; return 1; }
-  chmod 600 "${dest}"
+  tar czf "${dest}" -C "${staging}" "${files[@]}" 2>/dev/null \
+    || { rm -rf "${staging}"; rm -f "${dest}"; echo "pre-change backup failed" >&2; return 1; }
+  rm -rf "${staging}"
+  chmod 600 "${dest}" || return 1
   echo "pre-change backup: ${dest}"
   ls -t "${DIR}"/backups/pre-change-*.tar.gz 2>/dev/null \
     | { if [ -n "${keep}" ]; then grep -Fvx -- "${keep}" || true; else cat; fi; } \
@@ -1209,6 +1413,42 @@ wait_panel_url() {
   return 1
 }
 
+_upgrade_mark() {
+  # _upgrade_mark KEY — record one fact in the apply status file (mode
+  # 600, inside the rollback snapshot, atomic). Subshells in the binary
+  # policy can mark it too; the parent reads only these booleans, so a
+  # Worker is rolled back only when one was really deployed.
+  [ -n "${UPGRADE_STATUS_FILE:-}" ] || return 0
+  python3 - "${UPGRADE_STATUS_FILE}" "$1" <<'PYEOF'
+import json, os, sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+data[key] = True
+tmp = path + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f); f.write("\n"); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+PYEOF
+}
+
+sync_or_defer() {
+  # Ordinary paths sync now. A self-update apply only records that a
+  # sync is needed: KV must not be written in the new format before a
+  # changed Worker is deployed, and one controlled sync runs after it.
+  if [ "${UPGRADE_APPLY:-0}" = "1" ]; then
+    _upgrade_mark sync_needed
+    return 0
+  fi
+  [ -f "${DIR}/sync.py" ] || return 0
+  python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"
+}
+
 ensure_reconciled_tunnels() {
   # Update paths: restart only a proven stale running tunnel, respect
   # panel-off and deliberately inactive units, wait for the changed
@@ -1228,10 +1468,12 @@ ensure_reconciled_tunnels() {
       wait_panel_url "${old_panel}" || echo "warning: panel tunnel restarted; new URL not ready yet"
     fi
   fi
-  if [ "${changed}" = "1" ]; then
-    python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"
-  fi
-  systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
+  [ "${changed}" = "1" ] && sync_or_defer
+  # A self-update pauses the timers and resumes exactly those that were
+  # active; do not un-pause or enable the watchdog from its apply step.
+  [ "${UPGRADE_APPLY:-0}" = "1" ] \
+    || systemctl enable --now sui-watchdog.timer >/dev/null 2>&1 || true
+  return 0
 }
 
 vpn_healthy_code() {
@@ -1244,23 +1486,49 @@ vpn_healthy_code() {
 wait_panel() {
   local i code
   for i in $(seq 1 30); do
-    code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
+    code=$(http_code "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 3)
     [ "${code}" != "000" ] && return 0
     sleep 1
   done
   return 1
 }
 
+cf_curl() {
+  # Cloudflare token, URL and JSON body via curl config on stdin, never
+  # argv (ps) or logs: the URL alone carries the account id, namespace
+  # id and Worker/KV names. Callers still pass an ordinary curl command
+  # line; the URL and --data are lifted out of it here. File uploads (-F)
+  # name only our own local paths. Refuse a token/URL that could break
+  # out of a config line; a JSON body is escaped, never trusted raw.
+  local url="" data="" have_data=0 rest=() a
+  while [ "$#" -gt 0 ]; do
+    a="$1"; shift
+    case "${a}" in
+      http://*|https://*) url="${a}" ;;
+      --data) data="${1:-}"; have_data=1; shift ;;
+      *) rest+=("${a}") ;;
+    esac
+  done
+  [ -n "${url}" ] || return 1
+  case "${CF_API_TOKEN:-}${url}" in *'"'*|*'\'*|*[[:cntrl:]]*) return 1 ;; esac
+  {
+    printf 'header = "Authorization: Bearer %s"\n' "${CF_API_TOKEN}"
+    printf 'url = "%s"\n' "${url}"
+    if [ "${have_data}" = "1" ]; then
+      data="${data//\\/\\\\}"; data="${data//\"/\\\"}"
+      printf 'data-raw = "%s"\n' "${data}"
+    fi
+  } | curl -K - "${rest[@]}"
+}
+
 cf_api() {
   # cf_api METHOD PATH [json-body] -> response body on stdout
   local method="$1" path="$2" body="${3:-}"
   if [ -n "${body}" ]; then
-    curl -s --max-time 30 -X "${method}" "${CF_API}${path}" \
-      -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    cf_curl -s --max-time 30 -X "${method}" "${CF_API}${path}" \
       -H "Content-Type: application/json" --data "${body}"
   else
-    curl -s --max-time 30 -X "${method}" "${CF_API}${path}" \
-      -H "Authorization: Bearer ${CF_API_TOKEN}"
+    cf_curl -s --max-time 30 -X "${method}" "${CF_API}${path}"
   fi
 }
 
@@ -1361,10 +1629,9 @@ current_subdomain() {
   # transient outage can never be read as "none" and register a new
   # subdomain over every existing address on the account.
   local body code
-  body=$(curl -s --max-time 15 -w '
+  body=$(cf_curl -s --max-time 15 -w '
 %{http_code}' \
-    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/subdomain" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/subdomain" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
   case "${code}" in 200) : ;; 404) return 0 ;; *) return 2 ;; esac
   printf '%s' "${body}" | head -n -1 | python3 -c "
@@ -1487,9 +1754,8 @@ worker_name_taken() {
   # 000/403/5xx must never read as "free": that is how a second server
   # would silently take over another server's Worker during an outage.
   local code
-  code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' \
-    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${1}" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo 000)
+  code=$(cf_curl -s --max-time 15 -o /dev/null -w '%{http_code}' \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${1}" 2>/dev/null || echo 000)
   case "${code}" in 200) return 0 ;; 404) return 1 ;; *) return 2 ;; esac
 }
 
@@ -1592,10 +1858,9 @@ stored_ns_title() {
   # must never look like a mismatched id and move a live Worker to a
   # different namespace.
   local body code
-  body=$(curl -s --max-time 15 -w '
+  body=$(cf_curl -s --max-time 15 -w '
 %{http_code}' \
-    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
   case "${code}" in 200) : ;; 404) return 1 ;; *) return 2 ;; esac
   printf '%s' "${body}" | head -n -1 | python3 -c "
@@ -1787,9 +2052,8 @@ kv_get_value() {
   # return 2 when the call itself failed (000/403/5xx), so ownership
   # callers can fail closed instead of reading an outage as "no owner".
   local body code
-  body=$(curl -s --max-time 15 -w '\n%{http_code}' \
-    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}/values/${2}" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+  body=$(cf_curl -s --max-time 15 -w '\n%{http_code}' \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}/values/${2}" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
   case "${code}" in 200) : ;; 404) return 0 ;; *) return 2 ;; esac
   printf '%s' "${body}" | head -n -1
@@ -1865,9 +2129,8 @@ guard_namespace_owner() {
   # Sharing one Worker + KV between servers mixes their panel URLs and
   # subscriptions, so this is a hard stop, not a warning to wait out.
   local body code existing
-  body=$(curl -s --max-time 15 -w '\n%{http_code}' \
-    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}/values/server:id" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" 2>/dev/null || echo "000")
+  body=$(cf_curl -s --max-time 15 -w '\n%{http_code}' \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${1}/values/server:id" 2>/dev/null || echo "000")
   code=$(printf '%s' "${body}" | tail -1)
   existing=$(printf '%s' "${body}" | head -n -1)
   if [ "${code}" != "200" ] && [ "${code}" != "404" ]; then
@@ -1876,7 +2139,7 @@ guard_namespace_owner() {
   fi
   if [ "${code}" = "200" ] && [ -n "${existing}" ] \
      && [ "${existing}" != "${CLIENT_UUID:-}" ]; then
-    echo "ERROR: this KV namespace already belongs to another server (server:id ${existing}; this server's code is $(server_code))."
+    echo "ERROR: this KV namespace already belongs to another server."
     echo "Sharing one Worker + KV between servers mixes their panel URLs and subscriptions."
     echo "Give this server its own names and re-run, e.g.:"
     echo "  WORKER_NAME=example-panel-2 KV_TITLE=example-panel-2 sudo -E bash install.sh deploy-worker"
@@ -1891,7 +2154,7 @@ install_global_command() {
   # and `sudo filtersui` (the numbered menu) both work from any
   # directory afterwards, with no cd.
   if [ "${BUNDLE_DIR}" != "${DIR}" ]; then
-    cp "${BUNDLE_DIR}/install.sh" "${DIR}/install.sh" || return 1
+    atomic_copy "${BUNDLE_DIR}/install.sh" "${DIR}/install.sh" || return 1
   fi
   chmod +x "${DIR}/install.sh" || return 1
   ln -sf "${DIR}/install.sh" "${GLOBAL_LINK}" || return 1
@@ -2152,10 +2415,9 @@ deploy_worker() {
   # alerts.py reads state/alerts files itself: no secret on argv or stdout.
   # Without alerts.json this is exactly the old KV (+ optional SUB_SECRET)
   # metadata; with alerts it adds plain labels and secret_text credentials.
-  python3 "${DIR}/alerts.py" worker-metadata "${meta}" "${ns_id}" "${STATE}" \
+  python3 "${DIR}/alerts.py" worker-metadata "${meta}" - "${STATE}" \
     || { echo "could not build worker metadata"; return 1; }
-  resp=$(curl -s --max-time 60 -X PUT "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+  resp=$(cf_curl -s --max-time 60 -X PUT "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}" \
     -F "metadata=@${meta};type=application/json" \
     -F "worker.js=@${DIR}/worker.js;type=application/javascript+module")
   rm -f "${meta}"
@@ -2179,29 +2441,43 @@ deploy_worker() {
 
 set_panel_suburi() {
   # Point the panel's subscription links at this server's worker URL
-  # (with the secret, when set): s-ui composes each client's link as
-  # subURI + client name, so this is what makes panel-generated links
-  # work without editing. Always sets it — a stale subURI after a
-  # worker/subdomain move would keep pointing panel links at the old
-  # address. The panel reads settings from the DB per request; restart
-  # it so the new value is picked up for sure.
-  local sub_uri
+  # (with the secret, when set). The URI carries a secret, so it goes
+  # to Python in the environment, never argv or output. Restart the
+  # panel only when the stored value really changed: a Worker code
+  # update at the same address must not interrupt a healthy panel.
+  local sub_uri status=0
   if [ -n "${SUB_SECRET:-}" ]; then
     sub_uri="https://${WORKER_NAME}.${SUBDOMAIN}.workers.dev/sub/${SUB_SECRET}/"
   else
     sub_uri="https://${WORKER_NAME}.${SUBDOMAIN}.workers.dev/sub/"
   fi
-  python3 - "${DBFILE}" "${sub_uri}" <<'PYEOF' || { echo "warning: could not set panel subURI in DB"; return 0; }
-import sqlite3, sys
-db, uri = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(db)
-cur = con.execute("UPDATE settings SET value=? WHERE key='subURI'", (uri,))
+  FILTERSUI_SUB_URI="${sub_uri}" python3 - "${DBFILE}" <<'PYEOF' || status=$?
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1], timeout=5)
+row = con.execute("SELECT value FROM settings WHERE key='subURI'").fetchone()
+old = row[0] if row else None
+if isinstance(old, (bytes, bytearray)):
+    old = bytes(old).decode("utf-8", "replace")
+if old == os.environ["FILTERSUI_SUB_URI"]:
+    raise SystemExit(0)
+cur = con.execute("UPDATE settings SET value=? WHERE key='subURI'",
+                  (os.environ["FILTERSUI_SUB_URI"],))
 if cur.rowcount == 0:
-    con.execute("INSERT INTO settings(key,value) VALUES('subURI',?)", (uri,))
+    con.execute("INSERT INTO settings(key,value) VALUES('subURI',?)",
+                (os.environ["FILTERSUI_SUB_URI"],))
 con.commit(); con.close()
-print(f"panel subscription URI set to {uri}")
+raise SystemExit(10)
 PYEOF
-  systemctl restart sui-panel >/dev/null 2>&1 || true
+  if [ "${status}" = "10" ]; then
+    echo "panel subscription URI updated"
+    # A deliberately stopped panel is not resurrected for a DB string.
+    if systemctl is-active --quiet sui-panel; then
+      systemctl restart sui-panel >/dev/null 2>&1 || true
+    fi
+  elif [ "${status}" != "0" ]; then
+    echo "warning: could not set panel subURI in DB"
+  fi
+  return 0
 }
 
 cmd_change_subdomain() {
@@ -2211,6 +2487,7 @@ cmd_change_subdomain() {
   # each other server must re-run deploy-worker afterwards so its
   # stored worker URL is refreshed. Use it to drop an old shared or
   # guessable subdomain for a custom one.
+  acquire_maintenance_lock
   load_state
   [ -n "${CF_API_TOKEN:-}" ] || { echo "no Cloudflare token in state; run install first"; return 1; }
   [ -n "${CF_ACCOUNT_ID:-}" ] || { echo "no Cloudflare account in state; run install first"; return 1; }
@@ -2323,11 +2600,11 @@ run_checks() {
   if systemctl is-active --quiet sui-tunnel; then echo "PASS tunnel service active"; else echo "FAIL tunnel service not active"; fi
   if panel_tunnel_disabled; then echo "SKIP panel tunnel service (panel-off)"; elif systemctl is-active --quiet sui-panel-tunnel; then echo "PASS panel tunnel service active"; else echo "FAIL panel tunnel service not active"; fi
   local code
-  code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
+  code=$(http_code "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 5)
   if [ "${code}" = "200" ]; then echo "PASS panel login page on secret path (HTTP 200)"; else echo "FAIL panel login page on secret path (HTTP ${code})"; fi
-  code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || echo 000)
+  code=$(http_code "http://127.0.0.1:${PANEL_PORT}/" 5)
   if [ "${code}" = "404" ]; then echo "PASS panel root path returns 404 (panel hidden)"; else echo "FAIL panel root path (HTTP ${code}, expected 404)"; fi
-  code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${IN_PORT}/" 2>/dev/null || echo 000)
+  code=$(http_code "http://127.0.0.1:${IN_PORT}/" 5)
   if vpn_healthy_code "${code}"; then echo "PASS sing-box inbound responds on 127.0.0.1:${IN_PORT} (HTTP ${code})"; else echo "FAIL sing-box inbound on 127.0.0.1:${IN_PORT} (HTTP ${code})"; fi
   local u
   u=$(tunnel_url)
@@ -2335,7 +2612,7 @@ run_checks() {
   u=$(panel_tunnel_url)
   if panel_tunnel_disabled; then echo "SKIP panel tunnel URL (panel-off)"; elif [ -n "${u}" ]; then echo "PASS panel URL: ${u}${PANEL_BASE_PATH}"; else echo "FAIL panel tunnel URL not found yet (see: sudo bash install.sh status)"; fi
   if [ -n "${WORKER_URL:-}" ]; then
-    code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${WORKER_URL}/health" 2>/dev/null || echo 000)
+    code=$(http_code "${WORKER_URL}/health" 10)
     if [ "${code}" = "200" ]; then echo "PASS worker /health OK: ${WORKER_URL}"; else echo "FAIL worker /health (HTTP ${code}): ${WORKER_URL}"; fi
   else
     echo "SKIP worker check (not deployed)"
@@ -2348,12 +2625,12 @@ run_checks() {
     local sub_url="${WORKER_URL}/sub/"
     [ -n "${SUB_SECRET:-}" ] && sub_url="${sub_url}${SUB_SECRET}/"
     sub_url="${sub_url}${CLIENT_UUID}"
-    code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${sub_url}" 2>/dev/null || echo 000)
+    code=$(http_code "${sub_url}" 10)
     if [ "${code}" = "200" ]; then echo "PASS worker /sub serves this client (HTTP 200)"; else echo "FAIL worker /sub (HTTP ${code}): subscription not served"; fi
   fi
   u=$(tunnel_url)
   if [ -n "${u}" ]; then
-    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${u}/" 2>/dev/null || echo 000)
+    code=$(http_code "${u}/" 8)
     if vpn_healthy_code "${code}"; then
       echo "PASS VPN inbound via tunnel (HTTP ${code}; 404 is healthy)"
     else
@@ -2364,7 +2641,7 @@ run_checks() {
   if panel_tunnel_disabled; then
     echo "SKIP panel via tunnel (panel-off)"
   elif [ -n "${u}" ]; then
-    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${u}${PANEL_BASE_PATH}login" 2>/dev/null || echo 000)
+    code=$(http_code "${u}${PANEL_BASE_PATH}login" 8)
     if [ "${code}" = "200" ]; then echo "PASS panel login page via tunnel (HTTP 200)"; else echo "FAIL panel via tunnel (HTTP ${code})"; fi
   fi
   # Last sync run: when it ran, and whether it failed.
@@ -2388,6 +2665,7 @@ run_checks() {
 
 cmd_install() {
   need_root install
+  acquire_maintenance_lock
   if [ -f "${STATE}" ]; then load_state; fi
   # Always, not only for an old state file: an existing DB wins over
   # state and defaults. A deliberately disabled panel tunnel is also
@@ -2414,7 +2692,7 @@ cmd_install() {
   install_global_command \
     || echo "warning: could not install the global sui-vpn command (use bash install.sh from this directory)"
   init_panel_db
-  write_units
+  write_units || die "could not write the systemd units"
   : >> "${TLOG}"
   : >> "${PTLOG}"
   # A stray process on the panel port would make the panel crash-loop
@@ -2571,6 +2849,7 @@ cmd_status() {
 
 cmd_panel_on() {
   need_root panel-on
+  acquire_maintenance_lock
   load_state
   # Reconcile first (DB ports/bindings -> units), then the stale-origin
   # ensure: a tunnel left running on an old port is restarted, a
@@ -2596,6 +2875,7 @@ cmd_panel_on() {
 
 cmd_panel_off() {
   need_root panel-off
+  acquire_maintenance_lock
   systemctl disable --now sui-panel-tunnel >/dev/null 2>&1 \
     || die "could not disable sui-panel-tunnel; panel internet access may still be ON (journalctl -u sui-panel-tunnel)"
   if systemctl is-active --quiet sui-panel-tunnel; then
@@ -2637,6 +2917,17 @@ sys.exit(0 if parts(sys.argv[1]) > parts(sys.argv[2]) else 1)
 ' "$1" "$2" 2>/dev/null
 }
 
+version_eq() {
+  # Numeric equality: 1.06.0 is 1.6.0, never a string comparison.
+  python3 -c '
+import sys
+def parts(v):
+    out = [int(x) for x in v.split(".") if x.isdigit()]
+    return out + [0] * (3 - len(out))
+sys.exit(0 if parts(sys.argv[1]) == parts(sys.argv[2]) else 1)
+' "$1" "$2" 2>/dev/null
+}
+
 replace_binary() {
   # replace_binary SRC DST — never cp over a running executable: Linux
   # refuses that with ETXTBSY, which would leave the bad binary in
@@ -2672,7 +2963,7 @@ tunnel_answers() {
   # retries, because a new quick-tunnel hostname can precede its edge.
   local i code
   for i in $(seq 1 15); do
-    code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "${1}/" 2>/dev/null || echo 000)
+    code=$(http_code "${1}/" 8)
     if [ "$2" = "vpn" ]; then vpn_healthy_code "${code}" && return 0
     elif [ "${code}" = "404" ]; then return 0; fi
     sleep 2
@@ -2739,11 +3030,11 @@ update_cloudflared_binary() {
       systemctl restart sui-panel-tunnel >/dev/null 2>&1 || true
       wait_panel_url "${old_panel}" || echo "warning: panel tunnel URL not ready yet after rollback"
     fi
-    [ -f "${DIR}/sync.py" ] && { python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"; }
+    sync_or_defer
     return 1
   fi
   if [ "${vpn_was}" = "1" ] || [ "${panel_was}" = "1" ]; then
-    [ -f "${DIR}/sync.py" ] && { python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"; }
+    sync_or_defer
     echo "tunnels restarted on the new cloudflared and synced; clients pick the new tunnel hostname up on their next subscription update."
   fi
   return 0
@@ -2761,8 +3052,15 @@ check_and_update_binaries() {
   # sync-now and the alerts commands do not, and updating against stale
   # state ports could health-check the wrong port (rolling a good
   # binary back) or restart a correct tunnel on every check.
-  ( reconcile_existing_install; update_sui_binary best-effort ) \
-    || echo "warning: s-ui update skipped or rolled back; the working install is unchanged"
+  if [ "${UPGRADE_APPLY:-0}" = "1" ]; then
+    # Units were already reconciled hard by the apply itself; only the
+    # binary half is best effort here, and no work is repeated.
+    ( update_sui_binary best-effort ) \
+      || echo "warning: s-ui update skipped or rolled back; the working install is unchanged"
+  else
+    ( reconcile_existing_install; update_sui_binary best-effort ) \
+      || echo "warning: s-ui update skipped or rolled back; the working install is unchanged"
+  fi
   update_cloudflared_binary \
     || echo "warning: cloudflared update skipped or rolled back; the working install is unchanged"
   return 0
@@ -2845,6 +3143,16 @@ update_sui_binary() {
   fi
   mv "${BIN}/sui.new" "${BIN}/sui"
   echo "new: $("${BIN}/sui" -v 2>/dev/null | head -1)"
+  if ! systemctl is-active --quiet sui-panel; then
+    # Deliberately stopped: the verified binary is swapped in and must
+    # run -v (download_sui proved it), but the panel is never started
+    # just to prove an update. Its first real start is the operator's.
+    "${BIN}/sui" -v >/dev/null 2>&1 \
+      || die "new s-ui binary does not run; restore ${backup} manually"
+    ensure_reconciled_tunnels
+    echo "s-ui binary updated; the panel was stopped and stays stopped (not health-checked live)."
+    return 0
+  fi
   # Health-check the panel itself, not just systemd: a binary that runs
   # -v but never serves (bad migration, changed path) is rolled back to
   # the backup binary instead of leaving a dead panel behind.
@@ -2869,6 +3177,7 @@ cmd_update_sui() {
   # The name is kept for compatibility; it checks cloudflared too.
   # Explicit, so a failure is loud — with the working binaries kept.
   need_root update-sui
+  acquire_maintenance_lock
   load_state
   reconcile_existing_install
   update_sui_binary strict
@@ -2878,6 +3187,7 @@ cmd_update_sui() {
 
 cmd_deploy_worker() {
   need_root deploy-worker
+  acquire_maintenance_lock
   load_state
   check_and_update_binaries
   # Ship the current runtime scripts first, so a redeploy after a repo
@@ -2910,12 +3220,16 @@ cmd_sync_now() {
     esac
   done
   [ "${skip}" = "0" ] || die "--hostname needs a value"
-  [ "${dry}" = "1" ] || check_and_update_binaries
+  if [ "${dry}" != "1" ]; then
+    acquire_maintenance_lock
+    check_and_update_binaries
+  fi
   python3 "${DIR}/sync.py" "$@"
 }
 
 cmd_alerts_setup() {
   need_root alerts-setup
+  acquire_maintenance_lock
   load_state
   check_and_update_binaries
   ship_runtime_scripts || die "bundle scripts not found next to install.sh"
@@ -2939,6 +3253,7 @@ cmd_alerts_status() {
 
 cmd_alerts_off() {
   need_root alerts-off
+  acquire_maintenance_lock
   load_state
   check_and_update_binaries
   python3 "${DIR}/alerts.py" off
@@ -3107,6 +3422,7 @@ PYEOF
 
 cmd_restore() {
   need_root restore
+  acquire_maintenance_lock
   local file="${1:-}"
   if [ -z "${file}" ]; then
     # No file given: list the backups on this server and pick by
@@ -3195,6 +3511,7 @@ cmd_restore() {
 
 cmd_uninstall() {
   need_root uninstall
+  acquire_maintenance_lock
   # Destructive: always ask first, in the menu and on the command line.
   echo "This removes the s-ui panel, tunnels, sync timer and ${DIR}."
   echo "The Cloudflare Worker + KV namespace are NOT deleted."
@@ -3220,6 +3537,1040 @@ cmd_uninstall() {
   echo "removed sui units and ${DIR} only. Everything else untouched."
   echo "Note: the Cloudflare Worker + KV namespace were NOT deleted;"
   echo "remove them in the dashboard if wanted (see README: Uninstall)."
+}
+
+# ---- filtersui self-update (manual only; contract v1) ----
+# The installed code resolves this repo's main to one exact commit,
+# downloads only that commit, validates and extracts it without running
+# any of it, asks the operator, snapshots the install, journals the
+# update, pauses our timers, and only then runs the new bundle's
+# __upgrade-apply-v1. The apply step lives in the NEW bundle so future
+# files and units are installed by code that knows them; the old code
+# keeps the backup, the journal, the timers and rollback.
+#
+# Contract v1, in full: filtersui-runtime-files.txt declares every
+# top-level runtime file (never state or secrets) and
+# filtersui-external-paths.txt every external path apply may touch (sui-*
+# units/oneshots/timers/paths/drop-ins, our logrotate config, the two
+# global links). The old code snapshots the union of the old and new
+# declarations, with exact type and unit state, before new code runs.
+# Apply must write no undeclared external path, must keep runtime Python
+# import-safe, must keep KV readable by the previous Worker and sync for
+# one version (a format change bumps the sync digest), and must report
+# Worker deployment and sync through the status file. That is a
+# repository contract, not a sandbox: apply runs as root, and the trust
+# is GitHub over TLS plus this validation, with no independent signature.
+# A bundle without the exact v1 marker, manifests or apply dispatch is
+# refused. No timer ever calls this, and nothing here is in a traffic path.
+
+_self_update_fetch() {
+  # Sets SU_TMP/SU_SHA/SU_VERSION/SU_BUNDLE. Returns 1 with the install
+  # untouched on any network, archive or validation failure.
+  local code
+  command -v curl >/dev/null 2>&1 || { echo "ERROR: curl is required" >&2; return 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required" >&2; return 1; }
+  # Conservative disk room, from what is really here: the capped bundle
+  # and its extraction, the code snapshot, up to two DB snapshots with
+  # staging, a new plus a kept copy of each binary, and headroom; the
+  # unit filesystem is checked too when it is a different one.
+  python3 - "${DIR}" "${SYSTEMD_DIR}" "${DBFILE}" "${BIN}" <<'PYEOF' || return 1
+import os, shutil, sys
+install, units, db, bin_dir = sys.argv[1:5]
+MB = 1024 * 1024
+def size(path, fallback=0):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return fallback
+need = (16 + 32 + 32 + 32 + 32) * MB + 4 * size(db)
+need += 2 * size(os.path.join(bin_dir, "sui"), 48 * MB)
+need += 2 * size(os.path.join(bin_dir, "cloudflared"), 48 * MB)
+def existing(path):
+    while path and not os.path.exists(path):
+        path = os.path.dirname(path)
+    return path or "/"
+try:
+    if os.stat(existing(install)).st_dev == os.stat(existing(units)).st_dev:
+        need += 16 * MB
+    elif shutil.disk_usage(existing(units)).free < 16 * MB:
+        print("ERROR: less than 16 MB free on the unit filesystem; update not started",
+              file=sys.stderr); raise SystemExit(1)
+    free = shutil.disk_usage(existing(install)).free
+except OSError:
+    print("ERROR: cannot check free disk", file=sys.stderr); raise SystemExit(1)
+if free < need:
+    print(f"ERROR: {free // MB} MB free, this update wants about "
+          f"{need // MB} MB of room; update not started", file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+  SU_TMP=$(mktemp -d "${DIR}/.self-update.XXXXXX") || return 1
+  chmod 700 "${SU_TMP}"
+  # No redirect is followed at all: the API and codeload answer these
+  # exact URLs directly, so a redirect is a failure, not a new source.
+  code=$(curl -sS --proto '=https' --max-redirs 0 \
+    --connect-timeout 5 --max-time 15 --max-filesize 1048576 \
+    -H "Accept: application/vnd.github+json" \
+    -o "${SU_TMP}/commit.json" -w '%{http_code}' \
+    "https://api.github.com/repos/${SELF_UPDATE_REPO}/commits/main" 2>/dev/null) || true
+  case "${code}" in [0-9][0-9][0-9]) : ;; *) code=000 ;; esac
+  case "${code}" in
+    200) : ;;
+    403|429) echo "ERROR: GitHub API rate limit or refusal (HTTP ${code}); try again later. Nothing was changed." >&2; return 1 ;;
+    *) echo "ERROR: could not resolve filtersui main on GitHub (HTTP ${code}); check the network. Nothing was changed." >&2; return 1 ;;
+  esac
+  SU_SHA=$(python3 - "${SU_TMP}/commit.json" <<'PYEOF'
+import json, re, sys
+try:
+    sha = json.load(open(sys.argv[1], encoding="utf-8")).get("sha", "")
+except Exception:
+    raise SystemExit(1)
+if not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
+    raise SystemExit(1)
+print(sha)
+PYEOF
+  ) || { echo "ERROR: GitHub did not return one exact commit SHA; nothing was changed." >&2; return 1; }
+  code=$(curl -sS --proto '=https' --max-redirs 0 \
+    --connect-timeout 5 --max-time 60 --max-filesize 16777216 \
+    -o "${SU_TMP}/bundle.tar.gz" -w '%{http_code}' \
+    "https://codeload.github.com/${SELF_UPDATE_REPO}/tar.gz/${SU_SHA}" 2>/dev/null) || true
+  case "${code}" in [0-9][0-9][0-9]) : ;; *) code=000 ;; esac
+  [ "${code}" = "200" ] \
+    || { echo "ERROR: filtersui bundle download failed (HTTP ${code}); nothing was changed." >&2; return 1; }
+  SU_VERSION=$(python3 - "${SU_TMP}/bundle.tar.gz" "${SU_SHA}" "${SU_TMP}/bundle" <<'PYEOF'
+import gzip, io, json, os, re, shutil, signal, subprocess, sys, tarfile
+archive, sha, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+top = "S-UI-Panel-For-Filtered-VPS-" + sha
+core = {"install.sh", "sync.py", "sui_setup.py", "watchdog.py", "alerts.py",
+        "doctor.py", "worker.js", "tar-progress.sh",
+        "filtersui-runtime-files.txt", "filtersui-external-paths.txt"}
+reserved = {"alerts.json", "sync-state.json", "watchdog-state.json",
+            "state.env", "sync.lock", "tunnel.log", "panel-tunnel.log",
+            "worker-meta.json", ".self-update-journal.json",
+            ".sui-vpn-maintenance.lock"}
+def fail(msg):
+    print("ERROR: " + msg + "; nothing was changed.", file=sys.stderr)
+    raise SystemExit(1)
+signal.signal(signal.SIGALRM, lambda *a: fail("downloaded bundle validation timed out"))
+signal.setitimer(signal.ITIMER_REAL, 20)
+try:
+    # Decompression has its own byte cap and deadline: a small gzip bomb
+    # never reaches the tar parser at full size.
+    with gzip.open(archive, "rb") as f:
+        raw = f.read(40 * 1024 * 1024 + 1)
+    if len(raw) > 40 * 1024 * 1024:
+        fail("downloaded bundle decompresses too large")
+    tar = tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+    members = tar.getmembers()
+except SystemExit:
+    raise
+except Exception:
+    fail("downloaded bundle is not a readable .tar.gz")
+signal.setitimer(signal.ITIMER_REAL, 60)
+if len(members) > 500:
+    fail("downloaded bundle has too many members")
+seen, total = set(), 0
+for m in members:
+    name = m.name.rstrip("/")
+    parts = name.split("/")
+    if (not name or name in seen or m.name.startswith(("/", "\\"))
+            or "\\" in m.name or any(ord(c) < 32 for c in m.name)
+            or parts[0] != top or any(x in ("", ".", "..") for x in parts)
+            or not (m.isdir() or m.isfile())):
+        fail("downloaded bundle has an unsafe or unexpected member")
+    seen.add(name)
+    if m.isfile():
+        total += m.size
+        if m.size > 4 * 1024 * 1024 or total > 32 * 1024 * 1024:
+            fail("downloaded bundle is too large")
+# Extract by hand: regular files and directories only, our modes, no
+# owner, setuid, link or device from the archive is ever honoured.
+for m in members:
+    rel = m.name.rstrip("/").split("/", 1)[1] if "/" in m.name.rstrip("/") else ""
+    if not rel:
+        continue
+    target = os.path.join(dest, rel)
+    if m.isdir():
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        continue
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    src = tar.extractfile(m)
+    if src is None:
+        fail("downloaded bundle member could not be read")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    left = m.size
+    with os.fdopen(fd, "wb") as out:
+        while left:
+            chunk = src.read(min(65536, left))
+            if not chunk:
+                fail("downloaded bundle is truncated")
+            out.write(chunk); left -= len(chunk)
+try:
+    manifest = [x.strip() for x in
+                open(os.path.join(dest, "filtersui-runtime-files.txt"),
+                     encoding="utf-8").read().splitlines() if x.strip()]
+    external = [x.split() for x in
+                open(os.path.join(dest, "filtersui-external-paths.txt"),
+                     encoding="utf-8").read().splitlines() if x.strip()]
+    install = open(os.path.join(dest, "install.sh"), encoding="utf-8").read()
+except Exception:
+    fail("downloaded bundle has no readable manifests or installer")
+if (len(manifest) > 64 or len(set(manifest)) != len(manifest)
+        or not core <= set(manifest) or reserved & set(manifest)
+        or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py|js|txt|json)", x)
+               for x in manifest)
+        or any(not os.path.isfile(os.path.join(dest, x)) for x in manifest)):
+    fail("downloaded bundle runtime manifest is unsafe or incomplete")
+unit = r"sui-[a-z0-9][a-z0-9-]*"
+patterns = {"unit": unit + r"\.service", "oneshot": unit + r"\.service",
+            "timer": unit + r"\.timer", "path": unit + r"\.path",
+            "dropin": unit + r"\.(?:service|timer|path)\.d/[A-Za-z0-9][A-Za-z0-9._-]*\.conf",
+            "logrotate": r"sui-vpn", "link": r"sui-vpn|filtersui"}
+external_core = {("unit", "sui-panel.service"), ("unit", "sui-tunnel.service"),
+                 ("unit", "sui-panel-tunnel.service"),
+                 ("oneshot", "sui-sync.service"), ("timer", "sui-sync.timer"),
+                 ("path", "sui-sync.path"), ("oneshot", "sui-watchdog.service"),
+                 ("timer", "sui-watchdog.timer"), ("logrotate", "sui-vpn"),
+                 ("link", "sui-vpn"), ("link", "filtersui")}
+items = []
+for line in external:
+    if (len(line) != 2 or line[0] not in patterns
+            or not re.fullmatch(patterns[line[0]], line[1])):
+        fail("downloaded bundle external-path manifest is unsafe")
+    items.append(tuple(line))
+names = [name for kind, name in items if kind != "link"]
+if (len(items) > 64 or len(set(items)) != len(items)
+        or not external_core <= set(items) or len(set(names)) != len(names)):
+    fail("downloaded bundle external-path manifest is unsafe or incomplete")
+versions = re.findall(r'(?m)^FILTERSUI_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$', install)
+if len(versions) != 1:
+    fail("downloaded bundle version is unreadable")
+# Exact lines, not substrings a comment could satisfy.
+if not (re.search(r"(?m)^# filtersui-upgrade-contract: v1$", install)
+        and re.search(r"(?m)^cmd_upgrade_apply_v1\(\) \{$", install)
+        and re.search(r"(?m)^  __upgrade-apply-v1\) cmd_upgrade_apply_v1 ;;$", install)):
+    fail("downloaded bundle has no v1 upgrade contract")
+# Syntax only; no downloaded code runs before the operator confirms.
+for name in manifest:
+    path = os.path.join(dest, name)
+    try:
+        text = open(path, encoding="utf-8").read()
+    except Exception:
+        fail("downloaded bundle file is not UTF-8: " + name)
+    if name.endswith(".py"):
+        try:
+            compile(text, name, "exec")
+        except SyntaxError:
+            fail("downloaded bundle Python syntax is bad: " + name)
+    elif name.endswith(".json"):
+        try:
+            json.loads(text)
+        except Exception:
+            fail("downloaded bundle JSON is bad: " + name)
+    elif name.endswith(".sh"):
+        if subprocess.run(["bash", "-n", path], capture_output=True,
+                          timeout=10).returncode:
+            fail("downloaded bundle shell syntax is bad: " + name)
+    elif name.endswith(".js"):
+        if not text.strip():
+            fail("downloaded bundle JavaScript is empty: " + name)
+        node = shutil.which("node")
+        if node and subprocess.run([node, "--check", path],
+                                   capture_output=True, timeout=10).returncode:
+            fail("downloaded bundle JavaScript syntax is bad: " + name)
+print(versions[0])
+PYEOF
+  ) || return 1
+  SU_BUNDLE="${SU_TMP}/bundle"
+}
+
+_stored_state_value() {
+  # One value from the state FILE, never the shell: an env override or a
+  # default must not pass for a stored identity.
+  grep "^$1=" "${STATE}" 2>/dev/null | tail -n 1 | cut -d= -f2-
+}
+
+_self_update_identity() {
+  # Sets SU_IDENTITY_COMPLETE from the stored identity alone. Returns 1
+  # when an env override disagrees with what is stored: a self-update
+  # never moves a server to another token, account, Worker or KV.
+  local pair key req
+  SU_CF_TOKEN=$(_stored_state_value CF_API_TOKEN)
+  SU_CF_ACCOUNT=$(_stored_state_value CF_ACCOUNT_ID)
+  SU_WORKER_NAME=$(_stored_state_value WORKER_NAME)
+  SU_KV_TITLE=$(_stored_state_value KV_TITLE)
+  SU_KV_ID=$(_stored_state_value KV_NAMESPACE_ID)
+  SU_WORKER_URL=$(_stored_state_value WORKER_URL)
+  for pair in "CF_API_TOKEN ${CF_API_TOKEN_REQ:-}" \
+              "CF_ACCOUNT_ID ${CF_ACCOUNT_ID_REQ:-}" \
+              "WORKER_NAME ${WORKER_NAME_REQ:-}" \
+              "KV_TITLE ${KV_TITLE_REQ:-}"; do
+    key="${pair%% *}"; req="${pair#* }"
+    if [ -n "${req}" ] && [ "${req}" != "$(_stored_state_value "${key}")" ]; then
+      echo "ERROR: ${key} in the environment disagrees with the stored identity; a self-update never changes it. Nothing was changed." >&2
+      return 1
+    fi
+  done
+  SU_IDENTITY_COMPLETE=0
+  if [ -n "${SU_CF_TOKEN}" ] && [ -n "${SU_CF_ACCOUNT}" ] \
+     && [ -n "${SU_WORKER_NAME}" ] && [ -n "${SU_KV_TITLE}" ] \
+     && [ -n "${SU_KV_ID}" ] && [ -n "${SU_WORKER_URL}" ] \
+     && [ "$(workers_dev_identity "${SU_WORKER_URL}" | cut -d' ' -f1)" = "${SU_WORKER_NAME}" ]; then
+    SU_IDENTITY_COMPLETE=1
+  fi
+  return 0
+}
+
+_self_update_snapshot() {
+  # Union of the old and new runtime and external declarations, exact
+  # type (regular/symlink/absent; a directory or anything else refuses
+  # the update before apply), unit file and active state. DB/state are
+  # backup_before_change's snapshot; rollback does not blindly restore a
+  # live DB over clients added or a binary migration.
+  local stamp
+  stamp=$(date +%Y%m%d-%H%M%S)
+  SU_SNAPSHOT="${DIR}/backups/self-update-${stamp}-$$"
+  runtime_files_list "${DIR}" > "${SU_TMP}/old-runtime" || return 1
+  runtime_files_list "${SU_BUNDLE}" > "${SU_TMP}/new-runtime" || return 1
+  external_paths_list "${DIR}" > "${SU_TMP}/old-external" || return 1
+  external_paths_list "${SU_BUNDLE}" > "${SU_TMP}/new-external" || return 1
+  python3 - "${SU_SNAPSHOT}" "${DIR}" "${SYSTEMD_DIR}" "${LOGROTATE_FILE}" \
+    "${GLOBAL_LINK}" "${FILTERSUI_LINK}" "${SU_TMP}" <<'PYEOF'
+import json, os, shutil, stat, subprocess, sys
+snap, install, units, logrotate, link_a, link_b, tmp = sys.argv[1:8]
+def read(name):
+    return [x for x in open(os.path.join(tmp, name), encoding="utf-8").read().splitlines() if x]
+def kind_of(path):
+    if os.path.islink(path):
+        return "symlink"
+    if not os.path.lexists(path):
+        return "absent"
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        return "regular"
+    return "other"
+os.makedirs(os.path.join(snap, "files"), mode=0o700)
+meta = {"code": [], "external": []}
+counter = [0]
+def record(item, path):
+    item["type"] = kind_of(path)
+    if item["type"] == "other":
+        print(f"ERROR: {path} is not a regular file, symlink or absent; update not started",
+              file=sys.stderr)
+        raise SystemExit(1)
+    if item["type"] == "symlink":
+        item["target"] = os.readlink(path)
+    elif item["type"] == "regular":
+        item["saved"] = str(counter[0]); counter[0] += 1
+        shutil.copy2(path, os.path.join(snap, "files", item["saved"]))
+    return item
+old, new = read("old-runtime"), read("new-runtime")
+for name in old + [x for x in new if x not in old]:
+    meta["code"].append(record(
+        {"name": name, "old": name in old, "new": name in new},
+        os.path.join(install, name)))
+def declarations(name):
+    return [tuple(x.split()) for x in read(name)]
+old_x, new_x = declarations("old-external"), declarations("new-external")
+for kind, name in old_x + [x for x in new_x if x not in old_x]:
+    if kind == "logrotate":
+        path = logrotate
+    elif kind == "link":
+        path = link_a if name == "sui-vpn" else link_b
+    else:
+        path = os.path.join(units, name)
+    item = record({"kind": kind, "name": name, "path": path,
+                   "old": (kind, name) in old_x, "new": (kind, name) in new_x}, path)
+    if kind in ("unit", "oneshot", "timer", "path"):
+        try:
+            out = subprocess.run(
+                ["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", name],
+                capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            out = ""
+        values = dict(x.split("=", 1) for x in out.splitlines() if "=" in x)
+        item["active_state"] = values.get("ActiveState", "")
+        item["unit_file_state"] = values.get("UnitFileState", "")
+    meta["external"].append(item)
+fd = os.open(os.path.join(snap, "meta.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(meta, f); f.write("\n"); f.flush(); os.fsync(f.fileno())
+PYEOF
+}
+
+_self_update_meta_list() {
+  # _self_update_meta_list paused|timers|oneshots — names from the snapshot.
+  python3 - "${SU_SNAPSHOT}/meta.json" "$1" <<'PYEOF'
+import json, sys
+meta = json.load(open(sys.argv[1], encoding="utf-8"))
+mode = sys.argv[2]
+for item in meta["external"]:
+    if mode == "oneshots" and item["kind"] == "oneshot" and item["old"]:
+        print(item["name"])
+    elif mode == "timers" and item["kind"] in ("timer", "path") and item["old"]:
+        print(item["name"])
+    elif (mode == "paused" and item["old"] and item["kind"] in ("timer", "path")
+          and item.get("active_state") in ("active", "activating", "reloading")):
+        print(item["name"])
+    elif mode == "new-timers" and item["kind"] in ("timer", "path") and item["new"] and not item["old"]:
+        print(item["name"])
+PYEOF
+}
+
+_self_update_restore() {
+  # Restore every item even when one fails, then report the failure.
+  # Units that did not exist are stopped and disabled before their files
+  # go; enable state and running services come back, a masked symlink
+  # stays a masked symlink, and timers are the caller's resume (exactly
+  # those that were paused). A oneshot is never started by a rollback.
+  python3 - "${SU_SNAPSHOT}" "${DIR}" <<'PYEOF'
+import json, os, shutil, subprocess, sys
+snap, install = sys.argv[1], sys.argv[2]
+meta = json.load(open(os.path.join(snap, "meta.json"), encoding="utf-8"))
+errors = []
+def run(*args, hard=False):
+    try:
+        rc = subprocess.run(["systemctl", *args], capture_output=True, timeout=30).returncode
+    except Exception:
+        rc = 1
+    if hard and rc:
+        errors.append("systemctl " + " ".join(args))
+    return rc
+for item in meta["external"]:
+    if item["kind"] in ("unit", "oneshot", "timer", "path") and item["type"] == "absent":
+        run("stop", item["name"]); run("disable", item["name"])
+def restore(item, dst):
+    try:
+        if item["type"] == "absent":
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            return
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+        if item["type"] == "symlink":
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(item["target"], dst)
+            return
+        tmp = dst + ".rollback." + str(os.getpid())
+        shutil.copy2(os.path.join(snap, "files", item["saved"]), tmp)
+        os.replace(tmp, dst)
+    except Exception as exc:
+        errors.append(f"{dst}: {exc.__class__.__name__}")
+for item in meta["code"]:
+    restore(item, os.path.join(install, item["name"]))
+for item in meta["external"]:
+    restore(item, item["path"])
+run("daemon-reload", hard=True)
+for item in meta["external"]:
+    if item["kind"] not in ("unit", "oneshot", "timer", "path"):
+        continue
+    if item["type"] == "regular":
+        if item.get("unit_file_state") == "enabled":
+            run("enable", item["name"], hard=True)
+        elif item.get("unit_file_state") == "disabled":
+            run("disable", item["name"], hard=True)
+    if item["kind"] == "unit" and item.get("active_state") == "active":
+        run("start", item["name"], hard=True)
+for error in errors:
+    print("ERROR: rollback could not restore " + error, file=sys.stderr)
+raise SystemExit(1 if errors else 0)
+PYEOF
+}
+
+_unit_show() {
+  systemctl show -p ActiveState -p Job "$1" 2>/dev/null
+}
+
+_unit_busy() {
+  # A running oneshot is activating, not active, and a queued one has a
+  # job: is-active alone would walk straight into a running sync.
+  local out state job
+  out=$(_unit_show "$1") || return 1
+  state=$(printf '%s\n' "${out}" | sed -n 's/^ActiveState=//p')
+  job=$(printf '%s\n' "${out}" | sed -n 's/^Job=//p')
+  [ -n "${job}" ] && return 0
+  case "${state}" in active|activating|deactivating|reloading) return 0 ;; *) return 1 ;; esac
+}
+
+_self_update_pause() {
+  # Stop only our declared timers/path, then let a running oneshot
+  # finish. 270s covers the units' own TimeoutStartSec (180/240) plus
+  # systemd's stop margin; a wedged oneshot aborts the update unchanged.
+  # Traffic units are not touched.
+  local u i busy
+  while IFS= read -r u; do
+    [ -n "${u}" ] || continue
+    case " ${SU_PAUSED[*]:-} " in *" ${u} "*) continue ;; esac
+    if _unit_busy "${u}"; then SU_PAUSED+=("${u}"); fi
+  done <<EOF
+$(_self_update_meta_list timers)
+EOF
+  _self_update_journal_write || return 1
+  for u in "${SU_PAUSED[@]:-}"; do
+    [ -n "${u}" ] || continue
+    systemctl stop "${u}" >/dev/null 2>&1 || return 1
+  done
+  for i in $(seq 1 270); do
+    busy=0
+    while IFS= read -r u; do
+      [ -n "${u}" ] && _unit_busy "${u}" && busy=1
+    done <<EOF
+$(_self_update_meta_list oneshots)
+EOF
+    [ "${busy}" = "0" ] && return 0
+    sleep 1
+  done
+  echo "ERROR: a sync/watchdog oneshot did not finish within 270s; update not started." >&2
+  return 1
+}
+
+_self_update_resume() {
+  # Hard status: every timer that was paused must be active again
+  # before an update may call itself finished or clear its journal.
+  local u rc=0
+  for u in "${SU_PAUSED[@]:-}"; do
+    [ -n "${u}" ] || continue
+    if ! systemctl start "${u}" >/dev/null 2>&1 \
+       || ! systemctl is-active --quiet "${u}" 2>/dev/null; then
+      echo "ERROR: ${u} did not resume" >&2
+      rc=1
+    fi
+  done
+  [ "${rc}" = "0" ] && SU_PAUSED=()
+  return "${rc}"
+}
+
+SU_JOURNAL_NAME=".self-update-journal.json"
+
+_self_update_journal_write() {
+  # Small, secret-free, atomic: which snapshot, which timers, which
+  # phase, and only the hash of the one-time apply token. A power cut or
+  # a lost SSH session is recovered from this on the next run.
+  SU_J_PAUSED="${SU_PAUSED[*]:-}" python3 - "${DIR}/${SU_JOURNAL_NAME}" \
+    "$(basename "${SU_SNAPSHOT}")" "${SU_VERSION}" "${SU_SHA}" \
+    "${SU_PHASE:-applying}" "${SU_WORKER_CHANGED:-0}" \
+    "${SU_TOKEN_SHA256:-}" <<'PYEOF'
+import json, os, sys
+path, snapshot, version, sha, phase, worker, token = sys.argv[1:8]
+data = {"snapshot": snapshot, "version": version, "sha": sha,
+        "phase": phase, "worker_changed": worker == "1",
+        "token_sha256": token,
+        "paused": os.environ.get("SU_J_PAUSED", "").split()}
+tmp = path + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f); f.write("\n"); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+PYEOF
+}
+
+_self_update_journal_load() {
+  # Validated journal into SU_* globals; anything malformed refuses.
+  local out key value
+  out=$(python3 - "${DIR}/${SU_JOURNAL_NAME}" <<'PYEOF'
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(d, dict):
+    raise SystemExit(1)
+if not re.fullmatch(r"self-update-\d{8}-\d{6}-\d+", str(d.get("snapshot", ""))):
+    raise SystemExit(1)
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(d.get("version", ""))):
+    raise SystemExit(1)
+if not re.fullmatch(r"[0-9a-f]{40}", str(d.get("sha", ""))):
+    raise SystemExit(1)
+if d.get("phase") not in ("applying", "applied", "rolled-back"):
+    raise SystemExit(1)
+if not re.fullmatch(r"[0-9a-f]{64}", str(d.get("token_sha256", ""))):
+    raise SystemExit(1)
+paused = d.get("paused")
+if (not isinstance(paused, list) or len(paused) > 32
+        or any(not re.fullmatch(r"sui-[a-z0-9][a-z0-9-]*\.(timer|path)", str(x))
+               for x in paused)):
+    raise SystemExit(1)
+print("snapshot=" + d["snapshot"])
+print("version=" + d["version"])
+print("sha=" + d["sha"])
+print("phase=" + d["phase"])
+print("worker_changed=" + ("1" if d.get("worker_changed") is True else "0"))
+print("token_sha256=" + d["token_sha256"])
+print("paused=" + " ".join(paused))
+PYEOF
+  ) || return 1
+  SU_PAUSED=()
+  while IFS='=' read -r key value; do
+    case "${key}" in
+      snapshot) SU_SNAPSHOT="${DIR}/backups/${value}" ;;
+      version) SU_VERSION="${value}" ;;
+      sha) SU_SHA="${value}" ;;
+      phase) SU_PHASE="${value}" ;;
+      worker_changed) SU_WORKER_CHANGED="${value}" ;;
+      token_sha256) SU_TOKEN_SHA256="${value}" ;;
+      paused) [ -n "${value}" ] && read -r -a SU_PAUSED <<< "${value}" ;;
+    esac
+  done <<EOF
+${out}
+EOF
+  UPGRADE_STATUS_FILE="${SU_SNAPSHOT}/apply-status.json"
+}
+
+_su_status() {
+  python3 - "${UPGRADE_STATUS_FILE:-}" "$1" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if isinstance(data, dict) and data.get(sys.argv[2]) is True else 1)
+PYEOF
+}
+
+_self_update_deploy_worker() {
+  # The self-update Worker path, and nothing else: stored identity only,
+  # stdin closed by the caller, the stored namespace verified by title
+  # and owner, then that one Worker's code and its existing alert cron.
+  # No prompt, no KV creation, no subdomain or route change, no identity
+  # recovery, no state or panel subURI write.
+  _self_update_identity || return 1
+  [ "${SU_IDENTITY_COMPLETE}" = "1" ] || return 1
+  local title rc meta resp ok
+  CF_API_TOKEN="${SU_CF_TOKEN}"; CF_ACCOUNT_ID="${SU_CF_ACCOUNT}"
+  WORKER_NAME="${SU_WORKER_NAME}"; KV_TITLE="${SU_KV_TITLE}"
+  KV_NAMESPACE_ID="${SU_KV_ID}"; WORKER_URL="${SU_WORKER_URL}"
+  export CF_API_TOKEN CF_ACCOUNT_ID KV_NAMESPACE_ID
+  title=$(stored_ns_title "${SU_KV_ID}"); rc=$?
+  if [ "${rc}" != "0" ] || [ "${title}" != "${SU_KV_TITLE}" ]; then
+    echo "ERROR: the stored KV namespace could not be verified; the Worker was not touched." >&2
+    return 1
+  fi
+  guard_namespace_owner "${SU_KV_ID}" || return 1
+  meta=$(mktemp "${DIR}/.worker-meta.XXXXXX") || return 1
+  chmod 600 "${meta}"
+  if ! python3 "${DIR}/alerts.py" worker-metadata "${meta}" - "${STATE}"; then
+    rm -f "${meta}"; echo "ERROR: could not build Worker metadata" >&2; return 1
+  fi
+  resp=$(cf_curl -s --max-time 60 -X PUT \
+    "${CF_API}/accounts/${CF_ACCOUNT_ID}/workers/scripts/${WORKER_NAME}" \
+    -F "metadata=@${meta};type=application/json" \
+    -F "worker.js=@${DIR}/worker.js;type=application/javascript+module")
+  rm -f "${meta}"
+  ok=$(printf '%s' "${resp}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('success'))" 2>/dev/null)
+  [ "${ok}" = "True" ] || { echo "ERROR: Worker upload failed: ${resp}" >&2; return 1; }
+  # Deployed from this instant, even if the cron half then fails.
+  _upgrade_mark worker_deployed
+  configure_alert_cron || return 1
+}
+
+_upgrade_deploy_worker() {
+  # Captured and redacted: an update needs no address or identity in its
+  # output, and a Cloudflare error body may echo one.
+  local log status=0
+  log=$(mktemp "${DIR}/.worker-deploy.XXXXXX") || return 1
+  chmod 600 "${log}"
+  ( _self_update_deploy_worker ) </dev/null >"${log}" 2>&1 || status=$?
+  if [ "${status}" != "0" ]; then
+    python3 - "${log}" "${STATE}" <<'PYEOF' >&2
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()[-4000:]
+try:
+    lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
+except OSError:
+    lines = []
+for line in lines:
+    if "=" in line:
+        key, value = line.split("=", 1)
+        if key in ("SUB_SECRET", "CF_API_TOKEN", "CF_ACCOUNT_ID", "WORKER_NAME",
+                   "KV_TITLE", "KV_NAMESPACE_ID", "WORKER_URL", "CLIENT_UUID",
+                   "PANEL_BASE_PATH", "PANEL_PASS", "WS_PATH") and len(value) >= 4:
+            text = text.replace(value, "<redacted>")
+text = re.sub(r"https://[^\s\"']+", "<address>", text)
+text = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}", "<id>", text)
+text = re.sub(r"\b[0-9a-fA-F]{32,}\b", "<id>", text)
+print(text.strip())
+PYEOF
+  fi
+  rm -f "${log}"
+  return "${status}"
+}
+
+_self_update_rollback() {
+  # Code and units always; the previous Worker only when the status file
+  # proves a new one was deployed; one old-code sync only when a new
+  # sync really wrote KV. Returns nonzero when any half is unfinished,
+  # so the journal survives and the next run retries exactly this.
+  local rc=0 deployed=0 synced=0
+  _su_status worker_deployed && deployed=1
+  _su_status sync_done && synced=1
+  if _self_update_restore; then
+    echo "code, units, logrotate and global commands restored." >&2
+  else
+    echo "ERROR: rollback restore was incomplete; snapshot kept at ${SU_SNAPSHOT}" >&2
+    rc=1
+  fi
+  _self_update_identity || rc=1
+  if [ "${deployed}" = "1" ]; then
+    if [ "${SU_IDENTITY_COMPLETE:-0}" = "1" ] && ( _upgrade_deploy_worker ) </dev/null; then
+      echo "previous Worker redeployed." >&2
+    else
+      echo "WARNING: the previous Worker could not be redeployed yet; the update journal is kept and the next update-filtersui retries it." >&2
+      rc=1
+    fi
+  fi
+  if [ "${synced}" = "1" ]; then
+    if [ "${SU_IDENTITY_COMPLETE:-0}" = "1" ] && python3 "${DIR}/sync.py" </dev/null; then
+      echo "KV re-synced by the restored code." >&2
+    else
+      echo "WARNING: KV was written by the new code and could not be re-synced by the restored code yet; it may need one sync (the timer retries, and one-version KV compatibility is part of the contract)." >&2
+      rc=1
+    fi
+  fi
+  echo "DB/state were not blindly restored; the pre-change snapshot is in ${DIR}/backups/. Binaries keep their own verified rollback." >&2
+  return "${rc}"
+}
+
+_self_update_finish_interrupted() {
+  # Journal recovery, shared by a signal and the next run. The journal
+  # is cleared only after rollback (or an already-applied update) and a
+  # verified timer resume.
+  local rc=0
+  [ "${SU_RECOVERING:-0}" = "1" ] && return 1
+  SU_RECOVERING=1
+  if [ "${SU_PHASE:-applying}" = "applying" ]; then
+    ( _self_update_rollback ) || rc=1
+    if [ "${rc}" = "0" ]; then
+      SU_PHASE="rolled-back"
+      _self_update_journal_write || rc=1
+    fi
+  fi
+  _self_update_resume || rc=1
+  if [ "${rc}" = "0" ]; then
+    rm -f "${DIR}/${SU_JOURNAL_NAME}"
+    SU_JOURNAL_ACTIVE=0
+  fi
+  SU_RECOVERING=0
+  return "${rc}"
+}
+
+_self_update_signal() {
+  trap - INT TERM HUP
+  echo "ERROR: filtersui update interrupted; recovering from its journal." >&2
+  if [ "${SU_JOURNAL_ACTIVE:-0}" = "1" ]; then
+    _self_update_finish_interrupted \
+      || echo "ERROR: recovery is unfinished; run sudo filtersui update-filtersui again to retry it." >&2
+  fi
+  [ -n "${SU_TMP:-}" ] && rm -rf "${SU_TMP}"
+  exit 130
+}
+
+cmd_update_filtersui() {
+  local status=0
+  SU_TMP=""; SU_JOURNAL_ACTIVE=0; SU_RECOVERING=0; SU_UPDATED=0
+  trap _self_update_signal INT TERM HUP
+  _self_update_main "$@" || status=$?
+  trap - INT TERM HUP
+  return "${status}"
+}
+
+_self_update_main() {
+  # Manual self-update. --check downloads and validates the exact bundle
+  # in a temporary directory, changes nothing, and exits 2 when a higher
+  # version is available (0 up to date, 1 could not check).
+  need_root update-filtersui
+  local check_only=0 ans status=0
+  if [ "$#" = "1" ] && [ "$1" = "--check" ]; then
+    check_only=1
+  elif [ "$#" != "0" ]; then
+    echo "usage: filtersui update-filtersui [--check]" >&2; return 1
+  fi
+  # Only the installed script may update the install: a stray clone
+  # updating a server it does not belong to is refused by canonical path.
+  if [ ! -f "${DIR}/install.sh" ] \
+     || [ "$(readlink -f "${SCRIPT_PATH}" 2>/dev/null)" != "$(readlink -f "${DIR}/install.sh" 2>/dev/null)" ]; then
+    echo "ERROR: update-filtersui runs only from the installed ${DIR}/install.sh (sudo filtersui update-filtersui). Nothing was changed." >&2
+    return 1
+  fi
+  if [ -n "${SUI_VERSION:-}" ] || [ -n "${CFD_VERSION_REQ:-}" ]; then
+    echo "ERROR: SUI_VERSION/CFD_VERSION pins are not accepted by a self-update, so one can never silently downgrade a binary; pin through update-sui instead. Nothing was changed." >&2
+    return 1
+  fi
+  load_state
+  SU_PAUSED=(); SU_PHASE="applying"; SU_WORKER_CHANGED=0
+  if [ "${check_only}" = "1" ]; then acquire_maintenance_lock shared; else acquire_maintenance_lock; fi
+  if [ -f "${DIR}/${SU_JOURNAL_NAME}" ]; then
+    if [ "${check_only}" = "1" ]; then
+      echo "ERROR: an interrupted filtersui update is journalled; run sudo filtersui update-filtersui to recover it first." >&2
+      return 1
+    fi
+    _self_update_journal_load \
+      || { echo "ERROR: the self-update journal is unreadable; nothing was changed. Inspect ${DIR}/${SU_JOURNAL_NAME} by hand." >&2; return 1; }
+    [ -f "${SU_SNAPSHOT}/meta.json" ] \
+      || { echo "ERROR: the journalled rollback snapshot is missing; nothing was changed." >&2; return 1; }
+    SU_JOURNAL_ACTIVE=1
+    echo "an interrupted filtersui update to ${SU_VERSION} was found; recovering it before anything else."
+    if _self_update_finish_interrupted; then
+      if [ "${SU_PHASE}" = "applied" ]; then
+        echo "that update had already applied; its timers are resumed. Run update-filtersui again to check for anything newer."
+      else
+        echo "the interrupted update was rolled back and its timers resumed. Run update-filtersui again to retry the update."
+      fi
+    else
+      echo "ERROR: recovery is unfinished and the journal is kept; fix the named failure and run update-filtersui again." >&2
+    fi
+    return 1
+  fi
+  if ! _self_update_fetch; then
+    [ -n "${SU_TMP}" ] && rm -rf "${SU_TMP}"
+    return 1
+  fi
+  echo "filtersui installed: ${FILTERSUI_VERSION}"
+  echo "filtersui main:      ${SU_VERSION} (${SU_SHA:0:12})"
+  if ! version_gt "${SU_VERSION}" "${FILTERSUI_VERSION}"; then
+    if version_eq "${SU_VERSION}" "${FILTERSUI_VERSION}"; then
+      echo "already up to date; unversioned main commits are not installed."
+    else
+      echo "installed version is newer; refusing an automatic downgrade."
+    fi
+    rm -rf "${SU_TMP}"
+    return 0
+  fi
+  if [ "${check_only}" = "1" ]; then
+    echo "update available: sudo filtersui update-filtersui"
+    rm -rf "${SU_TMP}"; return 2
+  fi
+  cmp -s "${DIR}/worker.js" "${SU_BUNDLE}/worker.js" || SU_WORKER_CHANGED=1
+  if ! _self_update_identity; then rm -rf "${SU_TMP}"; return 1; fi
+  echo "This updates filtersui code/units, checks s-ui + cloudflared, and"
+  echo "redeploys the Worker only if worker.js changed. Subscription"
+  echo "addresses, users and panel-off are preserved; healthy panel/tunnels"
+  echo "are not restarted unless a binary or stale origin requires it."
+  if [ "${SU_WORKER_CHANGED}" = "1" ] && [ "${SU_IDENTITY_COMPLETE}" != "1" ]; then
+    echo "WARNING: worker.js changed, but the stored Cloudflare identity is incomplete (token, account, Worker name, KV title and id, Worker URL). The code can update without the Worker; the live Worker stays old until deploy-worker, under the one-version KV compatibility contract." >&2
+  fi
+  # An explicit y is required. In SSH that is the operator typing it; a
+  # root pipe saying y is the operator's own automation, not a timer,
+  # and no claim of human-only confirmation is made.
+  read -r -p "Update filtersui ${FILTERSUI_VERSION} -> ${SU_VERSION} (${SU_SHA:0:12})? [y/N] " ans || ans=""
+  case "${ans}" in y|Y) : ;; *)
+    echo "aborted; nothing was changed."; rm -rf "${SU_TMP}"; return 0 ;;
+  esac
+  if ! backup_before_change || ! _self_update_snapshot; then
+    echo "ERROR: pre-update backup failed; nothing was changed." >&2
+    rm -rf "${SU_TMP}"; return 1
+  fi
+  echo "rollback snapshot: ${SU_SNAPSHOT}"
+  UPGRADE_STATUS_FILE="${SU_SNAPSHOT}/apply-status.json"
+  SU_PAUSED=()
+  while IFS= read -r ans; do [ -n "${ans}" ] && SU_PAUSED+=("${ans}"); done <<EOF
+$(_self_update_meta_list paused)
+EOF
+  local token
+  token=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  SU_TOKEN_SHA256=$(printf '%s' "${token}" | sha256sum | awk '{print $1}')
+  SU_PHASE="applying"
+  if ! _self_update_journal_write; then
+    echo "ERROR: could not journal the update; nothing was changed." >&2
+    rm -rf "${SU_TMP}"; return 1
+  fi
+  SU_JOURNAL_ACTIVE=1
+  if ! _self_update_pause; then
+    _self_update_finish_interrupted || true
+    rm -rf "${SU_TMP}"; return 1
+  fi
+  FILTERSUI_UPGRADE_TOKEN="${token}" bash "${SU_BUNDLE}/install.sh" __upgrade-apply-v1 || status=$?
+  token=""
+  if [ "${status}" != "0" ]; then
+    echo "ERROR: filtersui ${SU_VERSION} apply/health check failed; rolling code and units back." >&2
+    _self_update_finish_interrupted \
+      || echo "ERROR: recovery is unfinished and the journal is kept; run update-filtersui again to retry it." >&2
+    rm -rf "${SU_TMP}"; return 1
+  fi
+  # A timer or path the new version introduces is enabled and joined to
+  # the resume list, journalled first so an interrupted resume is exact.
+  while IFS= read -r ans; do
+    [ -n "${ans}" ] || continue
+    systemctl enable "${ans}" >/dev/null 2>&1 || status=1
+    case " ${SU_PAUSED[*]:-} " in *" ${ans} "*) : ;; *) SU_PAUSED+=("${ans}") ;; esac
+  done <<EOF
+$(_self_update_meta_list new-timers)
+EOF
+  SU_PHASE="applied"
+  if [ "${status}" != "0" ] || ! _self_update_journal_write || ! _self_update_resume; then
+    echo "ERROR: filtersui ${SU_VERSION} applied, but its timers did not all resume; the journal is kept and the next update-filtersui finishes exactly that." >&2
+    rm -rf "${SU_TMP}"; return 1
+  fi
+  rm -f "${DIR}/${SU_JOURNAL_NAME}"
+  SU_JOURNAL_ACTIVE=0
+  rm -rf "${SU_TMP}"
+  # Only our own exact snapshot names, newest three kept.
+  python3 - "${DIR}/backups" <<'PYEOF' || true
+import os, re, shutil, sys
+root = sys.argv[1]
+items = []
+for name in os.listdir(root):
+    path = os.path.join(root, name)
+    if re.fullmatch(r"self-update-\d{8}-\d{6}-\d+", name) and os.path.isdir(path) and not os.path.islink(path):
+        items.append((os.path.getmtime(path), path))
+for _, path in sorted(items, reverse=True)[3:]:
+    shutil.rmtree(path)
+PYEOF
+  SU_UPDATED=1
+  echo "filtersui updated to ${SU_VERSION} (${SU_SHA:0:12})."
+  echo "check: sudo filtersui doctor"
+}
+
+cmd_upgrade_apply_v1() {
+  # Internal v1 contract, run only by the installed code after download
+  # validation, confirmation, backup, journal and timer pause. The
+  # one-time token must hash to the journal's; an env flag alone is
+  # never enough. Not a menu command.
+  need_root update-filtersui
+  [ "${BUNDLE_DIR}" != "${DIR}" ] || die "upgrade apply must run from a downloaded bundle"
+  [ -f "${DIR}/${SU_JOURNAL_NAME}" ] \
+    || die "upgrade apply is internal; use: sudo filtersui update-filtersui"
+  _self_update_journal_load || die "upgrade apply journal is unreadable"
+  [ "${SU_PHASE}" = "applying" ] || die "upgrade apply journal is not in the applying phase"
+  version_eq "${SU_VERSION}" "${FILTERSUI_VERSION}" \
+    || die "upgrade apply journal names a different version"
+  [ "$(printf '%s' "${FILTERSUI_UPGRADE_TOKEN:-}" | sha256sum | awk '{print $1}')" = "${SU_TOKEN_SHA256}" ] \
+    || die "upgrade apply is internal; use: sudo filtersui update-filtersui"
+  [ -f "${SU_SNAPSHOT}/meta.json" ] || die "upgrade rollback snapshot is missing"
+  UPGRADE_APPLY=1
+  load_state
+  _self_update_identity || die "stored identity check failed"
+  # Import check, after confirmation only: the contract keeps runtime
+  # Python import-safe (constants and definitions, work under __main__),
+  # so an import with no stdin, no bytecode and a deadline proves the
+  # modules load without running a command (stdin is this script).
+  PYTHONDONTWRITEBYTECODE=1 python3 - "${BUNDLE_DIR}" <<'PYEOF' || die "new runtime Python does not import"
+import importlib.util, os, signal, sys
+signal.signal(signal.SIGALRM, lambda *a: sys.exit(1))
+signal.setitimer(signal.ITIMER_REAL, 30)
+bundle = sys.argv[1]
+names = [x.strip() for x in open(os.path.join(bundle, "filtersui-runtime-files.txt"),
+                                 encoding="utf-8") if x.strip().endswith(".py")]
+sys.path.insert(0, bundle)
+for name in names:
+    spec = importlib.util.spec_from_file_location(
+        "filtersui_upgrade_" + name[:-3], os.path.join(bundle, name))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+PYEOF
+  load_db_ports || true
+  ensure_base_path
+  local panel_was=0 vpn_was=0 panel_tun_was=0 deployed=0 code i
+  systemctl is-active --quiet sui-panel 2>/dev/null && panel_was=1
+  systemctl is-active --quiet sui-tunnel 2>/dev/null && vpn_was=1
+  systemctl is-active --quiet sui-panel-tunnel 2>/dev/null && panel_tun_was=1
+  ship_runtime_scripts || die "could not ship the new runtime scripts"
+  install_global_command >/dev/null || die "could not update the global filtersui command"
+  # Declared removals: a runtime file or external path the old version
+  # had and the new one does not is removed here, and the snapshot puts
+  # it back on rollback. Removed units are stopped and disabled first.
+  python3 - "${SU_SNAPSHOT}/meta.json" "${DIR}" <<'PYEOF' || die "could not remove files the new version dropped"
+import json, os, subprocess, sys
+meta = json.load(open(sys.argv[1], encoding="utf-8"))
+for item in meta["code"]:
+    path = os.path.join(sys.argv[2], item["name"])
+    if item["old"] and not item["new"] and os.path.lexists(path):
+        os.unlink(path)
+for item in meta["external"]:
+    if item["old"] and not item["new"]:
+        if item["kind"] in ("unit", "oneshot", "timer", "path"):
+            subprocess.run(["systemctl", "stop", item["name"]], capture_output=True, timeout=30)
+            subprocess.run(["systemctl", "disable", item["name"]], capture_output=True, timeout=30)
+        if os.path.lexists(item["path"]):
+            os.unlink(item["path"])
+PYEOF
+  reconcile_existing_install || die "could not reconcile the existing install"
+  [ "${RECONCILE_WROTE_UNITS:-0}" = "1" ] || write_units || die "could not write the new units"
+  # Generated units, checked in the small: declared, present, the right
+  # section, no unexpanded shell. A masked unit stays masked. No
+  # systemd-analyze dependency, whose verdicts vary by host and version.
+  external_paths_list "${BUNDLE_DIR}" > "${SU_SNAPSHOT}/declared-external" \
+    || die "new external-path manifest is unreadable"
+  python3 - "${SU_SNAPSHOT}/declared-external" "${SYSTEMD_DIR}" \
+    "${LOGROTATE_FILE}" "${GLOBAL_LINK}" "${FILTERSUI_LINK}" "${DIR}" <<'PYEOF' || die "generated units did not validate"
+import os, sys
+declared, units, logrotate, link_a, link_b, install = sys.argv[1:7]
+sections = {"unit": "[Service]", "oneshot": "[Service]",
+            "timer": "[Timer]", "path": "[Path]"}
+for line in open(declared, encoding="utf-8"):
+    kind, name = line.split()
+    if kind == "link":
+        path = link_a if name == "sui-vpn" else link_b
+        if os.readlink(path) != os.path.join(install, "install.sh"):
+            raise SystemExit(1)
+        continue
+    path = logrotate if kind == "logrotate" else os.path.join(units, name)
+    if os.path.islink(path) and os.readlink(path) == "/dev/null":
+        continue
+    text = open(path, encoding="utf-8").read()
+    if not text.strip() or "${" in text or "\x00" in text:
+        raise SystemExit(1)
+    if kind in sections and ("[Unit]" not in text or sections[kind] not in text):
+        raise SystemExit(1)
+    if kind in ("unit", "oneshot") and "ExecStart=" not in text:
+        raise SystemExit(1)
+PYEOF
+  check_and_update_binaries
+  load_state
+  _self_update_identity || die "stored identity check failed"
+  if [ "${SU_WORKER_CHANGED}" = "1" ]; then
+    if [ "${SU_IDENTITY_COMPLETE}" = "1" ]; then
+      _upgrade_deploy_worker || die "changed Worker could not be deployed"
+      deployed=1
+      echo "changed Worker deployed at the existing address."
+    else
+      echo "WARNING: worker.js changed, but the stored Cloudflare identity is incomplete; the live Worker is still the old code. Run deploy-worker to finish that half." >&2
+    fi
+  fi
+  # One controlled sync, only now: implicit syncs were deferred so KV
+  # was never written in the new format before a changed Worker.
+  if _su_status sync_needed || [ "${deployed}" = "1" ]; then
+    if [ "${SU_IDENTITY_COMPLETE}" = "1" ]; then
+      if python3 "${DIR}/sync.py" </dev/null; then
+        _upgrade_mark sync_done
+      else
+        echo "warning: the post-update sync failed; the resumed sync timer will retry it" >&2
+      fi
+    else
+      echo "warning: a sync is needed, but the stored Cloudflare identity is incomplete; the timer can only retry once deploy-worker completes it" >&2
+    fi
+  fi
+  # Bounded local health, relative to what was running: a deliberately
+  # stopped unit or panel-off is not resurrected and not a failure.
+  if [ "${panel_was}" = "1" ]; then
+    systemctl is-active --quiet sui-panel || die "health check: panel is not active"
+    code=000
+    for i in $(seq 1 10); do
+      code=$(http_code "http://127.0.0.1:${PANEL_PORT}${PANEL_BASE_PATH}login" 5)
+      [ "${code}" = "200" ] && break
+      sleep 1
+    done
+    [ "${code}" = "200" ] || die "health check: local panel login HTTP ${code}"
+    code=$(http_code "http://127.0.0.1:${PANEL_PORT}/" 5)
+    [ "${code}" = "404" ] || die "health check: hidden panel root HTTP ${code}"
+    code=$(http_code "http://127.0.0.1:${IN_PORT}/" 5)
+    vpn_healthy_code "${code}" || die "health check: local inbound HTTP ${code}"
+  fi
+  [ "${vpn_was}" = "0" ] || systemctl is-active --quiet sui-tunnel \
+    || die "health check: VPN tunnel is not active"
+  [ "${panel_tun_was}" = "0" ] || systemctl is-active --quiet sui-panel-tunnel \
+    || die "health check: panel tunnel is not active"
+  if [ -n "${SU_WORKER_URL:-}" ]; then
+    code=000
+    for i in $(seq 1 5); do
+      code=$(http_code "${SU_WORKER_URL}/health" 5)
+      [ "${code}" = "200" ] && break
+      [ "${deployed}" = "1" ] || break
+      sleep 2
+    done
+    if [ "${deployed}" = "1" ] && [ "${code}" != "200" ]; then
+      die "health check: deployed Worker /health HTTP ${code}"
+    fi
+    [ "${code}" = "200" ] || echo "warning: Worker /health HTTP ${code} (code unchanged; not rolling back for a transient edge)" >&2
+  fi
+  echo "upgrade apply health check passed."
 }
 
 print_banner() {
@@ -3317,6 +4668,7 @@ cmd_menu() {
     echo "16) alerts-status     Alert configuration status"
     echo "17) alerts-off        Turn alerts off"
     echo "18) doctor            Read-only local diagnosis (offline, changes nothing)"
+    echo "19) update-filtersui  Update filtersui itself from GitHub (asks first)"
     echo " 0) exit"
     printf 'choice: '
     read -r choice || { echo ""; return 0; }
@@ -3340,9 +4692,19 @@ cmd_menu() {
       16|alerts-status) cmd_alerts_status ;;
       17|alerts-off) cmd_alerts_off ;;
       18|doctor) cmd_doctor || true ;;
+      19|update-filtersui)
+        cmd_update_filtersui || true
+        if [ "${SU_UPDATED:-0}" = "1" ]; then
+          # Never keep driving the menu with the old code in memory.
+          release_maintenance_lock
+          echo "restarting the menu on the new filtersui..."
+          exec bash "${DIR}/install.sh" menu
+        fi ;;
       help) cmd_help ;;
-      *) echo "invalid choice: '${choice}' — pick a number 0-18." ;;
+      *) echo "invalid choice: '${choice}' — pick a number 0-19." ;;
     esac
+    # An idle menu must not hold the maintenance lock against SSH.
+    release_maintenance_lock
   done
 }
 
@@ -3373,6 +4735,11 @@ usage: bash install.sh <command>
   alerts-off     turn alerts and the external cron off
   doctor         manual read-only local diagnosis: resources, ports, units,
                  neighbours (offline, changes nothing; exit 0/2/1)
+  update-filtersui [--check]
+                 manually update filtersui itself from this repo's main,
+                 pinned to one exact commit, only to a higher version,
+                 after confirmation, backup and health-check rollback;
+                 --check changes nothing (exit 2 = update available)
   help           show this list
 EOF
 }
@@ -3397,6 +4764,8 @@ case "${1:-menu}" in
   16|alerts-status) cmd_alerts_status ;;
   17|alerts-off) cmd_alerts_off ;;
   18|doctor) cmd_doctor ;;
+  19|update-filtersui) shift; cmd_update_filtersui "$@" ;;
+  __upgrade-apply-v1) cmd_upgrade_apply_v1 ;;
   help) cmd_help ;;
   *) cmd_help >&2; exit 1 ;;
 esac

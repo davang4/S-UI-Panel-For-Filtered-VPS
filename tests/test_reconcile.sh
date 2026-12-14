@@ -18,8 +18,8 @@ extract_fn() {
   ' "${REPO}/install.sh"
 }
 FN_TMP="${TMP}/fns.sh"; : > "${FN_TMP}"
-for fn in die valid_port_value load_state set_state load_db_ports \
-          ship_runtime_scripts unit_file_state panel_tunnel_disabled \
+for fn in die write_unit_file _upgrade_mark sync_or_defer valid_port_value load_state set_state load_db_ports \
+          runtime_files_list atomic_copy ship_runtime_scripts unit_file_state panel_tunnel_disabled \
           running_tunnel_origin ensure_tunnel_service \
           reconcile_existing_install fix_db_bindings runtime_scripts_current write_logrotate write_units backup_layout validate_backup_db \
           _url_from_log tunnel_url panel_tunnel_url wait_url wait_panel_url \

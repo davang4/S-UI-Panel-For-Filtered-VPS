@@ -121,7 +121,7 @@ type the command name — and the menu comes back after each action
 until you pick 0. A number also works as a direct argument
 (`sudo filtersui 3` runs `status`), and the direct commands work too.
 The menu is in English, and `filtersui` has its own version
-(`FILTERSUI_VERSION`, currently 1.5.0) — `sudo filtersui version`
+(`FILTERSUI_VERSION`, currently 1.6.0) — `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions:
 
 ```bash
@@ -163,6 +163,7 @@ reversible.
 | `uninstall` | Remove the install from the server (below). Asks first. |
 | `version` | Show the versions on this server: filtersui, s-ui, cloudflared. |
 | `doctor` | Manual, read-only, offline local diagnosis (menu 18): memory/swap/pressure/disk, binary versions, database vs state vs unit vs running tunnel ports, listeners, units and timers, sync and watchdog freshness, log sizes, and neighbours on a shared VPS (crash-looping services, the biggest processes). It contacts nothing, changes nothing, prints no secret or tunnel/subscription address or hostname (unit/process names are shown), and exits 0 (pass), 2 (warnings only) or 1 (a failure). |
+| `update-filtersui [--check]` | Manually update filtersui itself (menu 19), not just s-ui/cloudflared, only from the installed script. This repo has no dependable tags/releases yet, so `main` is the practical published line; the command resolves it to one exact commit, downloads only that commit over HTTPS with no redirect, safely validates the bundle and its declared runtime/external paths before running any of it, and installs it only when its version is strictly higher and you confirm with an explicit `y`. Equal-version commits, downgrades and binary pins are refused. It snapshots DB/state (SQLite online backup) plus declared code/units, journals the update so a power cut or lost SSH session is recovered on the next run, pauses and drains only our timers/oneshots, checks s-ui + cloudflared, redeploys a changed Worker only from the complete stored identity, syncs once after it, health-checks locally and rolls back on failure without blindly restoring a live DB. Trust is GitHub over TLS plus validation, with no independent signature. `--check` changes nothing and exits 2 when an update is available. No timer ever self-updates. Installs older than 1.6.0 do not have this option and must reach it once by the old manual bundle method. |
 | `help` | Show the command list. |
 
 ### Users
@@ -491,14 +492,15 @@ clients (v2rayNG/Hiddify) need because a link carries no DNS or routing.
 
 **Update policy, in the code:** every maintenance change — `install`
 and re-runs, `update-sui`, `deploy-worker`, `change-subdomain`,
-`restore`, `panel-on`, `alerts-setup`, `alerts-off`, manual `sync-now`
+`restore`, `panel-on`, `alerts-setup`, `alerts-off`, manual `sync-now`,
+manual `update-filtersui`
 — checks s-ui and cloudflared and updates them when it is safe.
 Already-latest downloads nothing and restarts nothing for the update itself; a failed check warns
 and keeps the working install; confirmation is asked only for a major
 s-ui jump; cloudflared is accepted only with a verified SHA-256;
 both keep backups and roll back on a failed health check; and no
 update ever changes the subscription secret, Worker, KV namespace,
-users or subscription address. Read-only commands, the sync timer,
+users or subscription address. Read-only commands (including `update-filtersui --check`), the sync timer,
 `panel-off` and `uninstall` never upgrade anything. The Worker
 `compatibility_date` stays `2025-01-01` deliberately (reviewed
 2026-12-12; newer dates only switch on runtime features this code

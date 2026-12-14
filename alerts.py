@@ -198,6 +198,9 @@ def _state_env(path):
 def worker_metadata(meta_path, namespace_id, state_path, config_path=CONFIG):
     """Write Worker upload metadata without secrets on argv or stdout."""
     env = _state_env(state_path)
+    if namespace_id == "-":
+        # The installer passes no namespace id on argv; state.env has it.
+        namespace_id = env.get("KV_NAMESPACE_ID", "")
     bindings = [{"type": "kv_namespace", "name": "SUB_KV",
                  "namespace_id": namespace_id}]
     if env.get("SUB_SECRET"):

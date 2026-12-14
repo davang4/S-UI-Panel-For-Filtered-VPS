@@ -188,7 +188,8 @@ verified binaries directly; a re-run checks the existing ones),
 `update-sui` (the name is kept for compatibility; it now checks
 cloudflared too), `deploy-worker`, `change-subdomain`, `restore`
 (a backup can carry old binaries), `panel-on`, `alerts-setup` and
-`alerts-off`, and a manual `sync-now` (not `--dry-run`). Read-only
+`alerts-off`, a manual `sync-now` (not `--dry-run`), and manual
+`update-filtersui` (not `--check`). Read-only
 commands (`show`, `status`, `version`, `backup`, `alerts-test`,
 `alerts-status`, and `doctor` — a manual, offline diagnosis that must
 not download or restart anything while it inspects), the 60-second sync
@@ -250,8 +251,9 @@ Rules for both binaries:
   no benefit and some risk. The Cloudflare v4 API endpoints used
   (scripts, KV, schedules, subdomain) are current. Bump the date only
   when a needed API requires it, and test the Worker when you do.
-  Worker code itself is redeployed by `install`, `deploy-worker` and
-  the alerts commands, not silently by every command.
+  Worker code itself is redeployed by `install`, `deploy-worker`, the
+  alerts commands, and a self-update only when `worker.js` changed,
+  not silently by every command.
 
 ## What still needs a live test
 
@@ -264,3 +266,90 @@ fast, a foreign site proxied, a call/WebRTC and an HTTP/3 site still
 working, panel speed normal, and only then open a checker on that
 device and read the DNS/WebRTC/IPv6 lines. Expect the datacenter,
 ASN, timezone and language lines to remain exactly what they are.
+
+## Filtersui self-update
+
+`update-filtersui` is manual only and runs only from the installed
+`~/sui-vpn/install.sh`, never a stray clone. There are no dependable tags
+or releases yet, so main is the practical published line, but it is never
+installed as a floating branch: the fixed official GitHub API resolves
+one 40-character commit, codeload is asked for exactly that SHA, no
+redirect is followed, and a strictly higher `FILTERSUI_VERSION` is
+required (numeric, so 1.06.0 is 1.6.0). Equal-version commits are
+deliberately not installed, so maintainers must bump the version for
+anything operators should receive; downgrades are refused, as are
+`SUI_VERSION`/`CFD_VERSION` pins here, so a self-update can never silently
+downgrade a binary. An explicit `y` is required: in SSH the operator
+types it, and a root pipe saying `y` is the operator's own automation.
+It is not human-only confirmation and no timer can start it.
+
+The archive is untrusted until validated: HTTPS, bounded time and bytes,
+a decompression byte cap and deadline before the tar parser, exact commit
+top directory, regular files/directories only, no links, devices,
+traversal or duplicates, both manifests below, the exact v1 marker,
+apply function and dispatch lines (not substrings a comment could
+satisfy), and shell/Python/JSON (and JavaScript when node is present)
+syntax, all before downloaded code runs or the operator is asked. Disk
+room is estimated conservatively from the database, both binaries, the
+bundle caps and the unit filesystem. GitHub being down or rate-limited, a
+bad archive, a full disk or a declined prompt changes nothing. The trust
+is GitHub over TLS plus this validation; there is no independent
+signature, and a compromised repo or GitHub account is not defended
+against.
+
+Contract v1 is declarative. `filtersui-runtime-files.txt` names every
+top-level runtime file, with state and secret names denied;
+`filtersui-external-paths.txt` names every external path apply may touch
+as abstract kinds: `sui-*` units, oneshots, timers, paths and drop-ins,
+our logrotate config, and the two global links. The old code snapshots
+the union of the old and new declarations before new code runs, with
+exact type (regular, symlink or absent; a directory refuses the update),
+unit file state and active state. A dropped runtime file or external path
+is removed on success and restored on rollback; a new unit is stopped,
+disabled and removed on rollback; a masked symlink stays masked. This is
+a repository contract, not a sandbox: apply runs as root and must simply
+never write an undeclared external path, must keep runtime Python
+import-safe, and must keep KV readable by the previous Worker and sync
+for one version, bumping the sync digest when a format changes so the
+controlled sync really writes it.
+
+Every mutating command shares one maintenance lock beside the install
+(install, deploy-worker, change-subdomain, update-sui, panel-on/off,
+restore, uninstall, alerts-setup/off, non-dry sync-now and the update);
+`--check` takes it shared, so it is refused while an update runs, and an
+idle menu holds nothing. After confirmation the old code snapshots
+DB/state/alerts (SQLite online backup, WAL included) and the declared
+code and external paths, writes a small secret-free journal, pauses only
+our declared timers/path and drains oneshots by `ActiveState` and job for
+up to 270 seconds (a running oneshot is `activating`), then runs the new
+bundle's internal `__upgrade-apply-v1`, bound to the journal by a
+one-time token whose hash alone is stored. A signal, a lost SSH session
+or a power cut is recovered from the journal by the trap or the next run,
+which rolls back or finishes an applied update's timer resume and then
+stops clearly; the journal is cleared only after a verified resume.
+
+Apply imports the new runtime Python under a deadline, ships manifest
+files atomically, reconciles DB ports and units with hard errors (atomic
+units, logrotate and daemon-reload included), validates the generated
+units in the small, and runs the binary policy above. Implicit syncs are
+deferred until after a changed Worker, then one controlled sync runs if
+needed and possible. The Worker path is dedicated and non-interactive:
+stored token, account, Worker name, KV title and id and Worker URL only,
+incompatible env overrides refused, the stored namespace verified, then
+that one Worker's code and its existing alert cron; no prompt, KV
+creation, subdomain or route change, identity recovery, state or panel
+subURI write. Incomplete stored identity is named before confirmation:
+the code may update without the Worker, with the live Worker loudly still
+old, under the one-version KV contract. A status file records whether a
+Worker was really deployed and whether a sync really wrote KV, so
+rollback redeploys the previous Worker and re-syncs with the restored
+code only in those cases, keeping the journal when either half cannot
+finish yet. A stopped panel gets a verified s-ui binary without being
+started or live-health-checked; an active but disabled tunnel is not
+enabled; panel-off, alerts, users and every address are preserved.
+Failure restores every declared item it can and reports the rest; it does
+not blindly restore a live DB or state, and binaries keep their own
+verified rollback. After a menu update the menu execs the new code rather
+than continuing on the old. Nothing is added to a timer, Worker request,
+client config or traffic path. Installs before 1.6.0 have no such command
+and need one last manual bundle.

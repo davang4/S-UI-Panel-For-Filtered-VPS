@@ -218,6 +218,26 @@ It prints `found this server's existing Worker + KV on Cloudflare
   Give this server its own names and re-run, as the message says.
   Never force two servers onto one Worker + KV.
 
+## `update-filtersui` says no update, or rolled back
+
+Main is installed only when its `FILTERSUI_VERSION` is strictly higher:
+an equal-version commit is not a release and a downgrade is never
+automatic. GitHub down/rate-limited, a bad bundle, a binary pin, a stray
+clone or a declined prompt changes nothing. On apply or local-health
+failure, declared code and external paths are restored from
+`~/sui-vpn/backups/self-update-<stamp>-<pid>/`, the previous Worker is
+redeployed only when a new one was really deployed, KV is re-synced only
+when the new code really wrote it, and the DB/state snapshot stays in
+`~/sui-vpn/backups/` without being blindly restored over a live DB. If a
+power cut or lost SSH session interrupts an update, the next
+`update-filtersui` finds its secret-free journal, rolls it back or
+finishes an applied update's timer resume, and stops: run it again to
+retry. A journal kept after a failure means a named half (Worker, KV or
+a timer) is unfinished; fix that and run it again. A changed Worker with
+incomplete stored Cloudflare identity stays old until `deploy-worker`.
+Run `sudo filtersui doctor`, fix the named local failure, then retry.
+Installs before 1.6.0 do not have menu 19 and need one last manual bundle.
+
 ## `update-sui` wiped the users / settings
 
 `update-sui` itself never touches the s-ui database — it only swaps
@@ -257,8 +277,10 @@ python3 -c "import sqlite3; c=sqlite3.connect('db/s-ui.db'); print('clients:', c
   (mode 600). `backup` prints the path, the size, and the `scp`
   command to download it; or download it with SFTP (e.g. in Termius)
   from the home directory.
-- **Auto snapshots** (before `update-sui` and re-install):
-  `~/sui-vpn/backups/pre-change-<stamp>.tar.gz`, last 5 kept.
+- **Auto snapshots** (before `update-sui`, `update-filtersui` and re-install):
+  `~/sui-vpn/backups/pre-change-<stamp>.tar.gz`, last 5 kept; the DB is a
+  SQLite online backup (WAL included), unlike the manual live-tree tar.
+  Self-update rollback snapshots sit beside them and are not DB restores.
 - **Restore** (`restore`, menu 11): with no file it lists both kinds
   on this server, newest first, and restores the one you pick by
   number. Give a path only for a backup copied in from outside

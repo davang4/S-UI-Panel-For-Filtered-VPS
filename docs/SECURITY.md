@@ -120,10 +120,16 @@ It contains every secret; without it, a dead VPS means new UUIDs and
 new subscription links for every client. There is no automatic backup
 — schedule the copy yourself.
 
-Before `update-sui` and before a re-install, the installer also
+Before `update-sui`, `update-filtersui` and a re-install, the installer also
 snapshots the DB + state to `~/sui-vpn/backups/` (last 5 kept, mode
 600), so a bad new binary can never take the clients and secrets
-with it.
+with it. That database copy uses SQLite's online backup API, so committed
+WAL pages are included consistently. The manual whole-tree `backup` is a
+different thing: a tar of the live tree, made to be copied off the server.
+Automatic self-update rollback is a third: it restores declared code,
+units and, only when really deployed or synced, the previous Worker and
+KV; it never blindly restores the snapshot DB or state over a live
+install, leaving that decision to the operator.
 
 ## Key rotation (when something leaks)
 
@@ -188,6 +194,18 @@ terminal, on demand, never in a persistent log.
   no secret, panel path, tunnel/subscription hostname or address, UUID,
   client name, path or
   command line. The tests plant secrets in every one of those places.
+- **Self-update:** the source repo is fixed in code, main is pinned to
+  one exact commit with no redirect followed, the archive and both
+  manifests are validated before any downloaded code runs, a higher
+  version and an explicit `y` are required (not human-only: a root pipe
+  is the operator's automation), and no timer can start it. Trust is
+  GitHub over TLS plus that validation, with no independent signature;
+  the declared-path contract is not a sandbox for root apply code. The
+  journal holds no secret, only a token hash. Cloudflare tokens, URLs and
+  JSON bodies, secret panel paths and tunnel URLs go to curl on stdin,
+  never argv; the panel path reaches Python in the environment; Worker
+  deploy output during an update is captured and redacted on failure.
+
 - **Never printed:** the Cloudflare API token (read hidden at the
   prompt, stored only in `state.env` mode 600). The worker has no
   `console.log` at all, so nothing lands in Cloudflare's logs

@@ -17,7 +17,7 @@ extract_fn() {
     on { print } on && /^}$/ { exit }' "${REPO}/install.sh"
 }
 FN="${TMP}/fns.sh"; : > "${FN}"
-for fn in die valid_port_value set_state db_recovery_state gen_state \
+for fn in die cf_curl valid_port_value set_state db_recovery_state gen_state \
   load_db_ports resolve_worker_names random_name valid_subdomain \
   valid_worker_name prompt_worker_name current_subdomain put_subdomain \
   ask_keep_or_change_subdomain register_subdomain worker_name_taken \
@@ -37,6 +37,14 @@ CF_API="https://api.example.invalid/v4"
 TOKEN_LINK="https://example.invalid/token"
 CALLS="${TMP}/calls"
 load_state() { . "${STATE}"; }
+
+curl_stub_url() {
+  # The installer sends sensitive URLs as curl stdin config, never argv.
+  case " $* " in
+    *" -K - "*) sed -n 's/^url = "\(.*\)"$/\1/p' ;;
+    *) local a url=""; for a in "$@"; do case "${a}" in http://*|https://*) url="${a}" ;; esac; done; printf '%s' "${url}" ;;
+  esac
+}
 systemctl() { :; }
 
 cf_api() {
@@ -50,8 +58,8 @@ cf_api() {
 }
 curl() {
   local url="" a
-  for a in "$@"; do case "${a}" in https://*) url="${a}" ;; esac; done
-  echo "curl $*" >> "${CALLS}"
+  url=$(curl_stub_url "$@")
+  echo "curl-argv $*" >> "${CALLS}"; echo "curl ${url}" >> "${CALLS}"
   case "${url}" in
     *"/workers/subdomain")
       if [ "${SUBDOMAIN_CODE}" = "200" ]; then

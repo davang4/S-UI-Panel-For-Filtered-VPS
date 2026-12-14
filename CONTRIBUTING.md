@@ -18,6 +18,15 @@ and no secret ever committed.
 - Never commit `state.env`, tokens, UUIDs, passwords, or tunnel
   hostnames. The `.gitignore` covers the generated files; keep it
   that way.
+- Self-update contract v1: a new runtime file goes in
+  `filtersui-runtime-files.txt` (never state or secrets, Python
+  import-safe), every external path apply may touch in
+  `filtersui-external-paths.txt`, and KV stays readable by the previous
+  Worker and sync for one version, with the sync digest bumped on a
+  format change. Apply runs as root; the manifests are a contract, not a
+  sandbox, so an undeclared external write is a bug even if it works.
+  Bump `FILTERSUI_VERSION` for anything operators should receive:
+  equal-version main commits are never installed.
 - Update the README (EN **and** FA), `CHANGELOG.md`, and the relevant
   doc under `docs/` in the same PR.
 - Keep the one-command install working: the installer must still run

@@ -33,7 +33,7 @@ extract_fn() {
 }
 FN_TMP="${TMP}/fns.sh"
 : > "${FN_TMP}"
-for fn in die valid_port_value validate_ports set_state fix_db_bindings wait_panel backup_layout load_db_ports ship_runtime_scripts unit_file_state \
+for fn in die http_code acquire_maintenance_lock release_maintenance_lock write_unit_file _upgrade_mark sync_or_defer external_paths_list valid_port_value validate_ports set_state fix_db_bindings wait_panel backup_layout load_db_ports runtime_files_list atomic_copy cf_curl ship_runtime_scripts unit_file_state \
           panel_tunnel_disabled running_tunnel_origin ensure_tunnel_service \
           reconcile_existing_install sync_state_info panel_port_squatter run_checks backup_before_change runtime_scripts_current write_logrotate write_units \
           _url_from_log tunnel_url panel_tunnel_url wait_url wait_panel_url ensure_reconciled_tunnels vpn_healthy_code validate_backup_db server_code \
@@ -52,7 +52,18 @@ STATE="${DIR}/state.env"
 DBFILE="${DIR}/db/s-ui.db"
 TLOG="${DIR}/tunnel.log"
 PTLOG="${DIR}/panel-tunnel.log"
-echo "db" > "${DBFILE}"
+python3 - "${DBFILE}" <<'PYEOF'
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("PRAGMA journal_mode=WAL")
+con.execute("PRAGMA wal_autocheckpoint=0")
+con.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+con.execute("INSERT INTO settings VALUES ('wal-proof', 'yes')")
+con.commit()
+# No checkpoint and no clean close: the row lives in the WAL, and only
+# the online backup API below can be trusted to include it.
+os._exit(0)
+PYEOF
 echo "state" > "${STATE}"
 PANEL_PORT=12095; SUB_PORT=12096; IN_PORT=11087
 PANEL_BASE_PATH="/example/"
@@ -75,9 +86,17 @@ printf 'Requesting new quick Tunnel\nhttps://vpn-example.trycloudflare.com\n' > 
 printf 'Requesting new quick Tunnel\nhttps://panel-example.trycloudflare.com\n' > "${PTLOG}"
 
 # ---- stubs ----
+
+curl_stub_url() {
+  # The installer sends sensitive URLs as curl stdin config, never argv.
+  case " $* " in
+    *" -K - "*) sed -n 's/^url = "\(.*\)"$/\1/p' ;;
+    *) local a url=""; for a in "$@"; do case "${a}" in http://*|https://*) url="${a}" ;; esac; done; printf '%s' "${url}" ;;
+  esac
+}
 systemctl() { return 0; }
 curl() {
-  local url="${@: -1}"
+  local url; url=$(curl_stub_url "$@")
   if [[ "${url}" == "http://127.0.0.1:${PANEL_PORT}/" || "${url}" == "http://127.0.0.1:${IN_PORT}/" || "${url}" == *"vpn-example.trycloudflare.com/" ]]; then printf '404'; else printf '200'; fi
 }
 
@@ -97,6 +116,13 @@ tar tzf "${newest}" > "${TMP}/contents.txt" 2>/dev/null
 check "backup contains the DB" "$(cat "${TMP}/contents.txt")" "db/s-ui.db"
 check "backup contains state.env" "$(cat "${TMP}/contents.txt")" "state.env"
 check "backup contains sync-state.json" "$(cat "${TMP}/contents.txt")" "sync-state.json"
+mkdir -p "${TMP}/backup-check" && tar xzf "${newest}" -C "${TMP}/backup-check"
+python3 - "${TMP}/backup-check/db/s-ui.db" <<'PYEOF' && ok "online backup contains the committed WAL row" || bad "WAL backup"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+assert con.execute("SELECT value FROM settings WHERE key='wal-proof'").fetchone() == ("yes",)
+assert con.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+PYEOF
 
 # ---- run_checks: healthy ----
 now=$(date +%s)
@@ -109,7 +135,7 @@ check "health: worker /health" "${out}" "PASS worker /health OK"
 check "health: VPN via tunnel 404 is healthy" "${out}" "PASS VPN inbound via tunnel (HTTP 404"
 # Public VPN edge failure is a FAIL even when every process is active.
 curl() {
-  local url="${@: -1}"
+  local url; url=$(curl_stub_url "$@")
   if [[ "${url}" == *"vpn-example.trycloudflare.com/" ]]; then printf '502';
   elif [[ "${url}" == "http://127.0.0.1:${PANEL_PORT}/" ]]; then printf '404';
   else printf '200'; fi
@@ -118,7 +144,7 @@ out="$(run_checks)"
 check "health: VPN via tunnel 502 fails" "${out}" "FAIL VPN inbound via tunnel (HTTP 502)"
 for edge_code in 503 520 524; do
   curl() {
-    local url="${@: -1}"
+    local url; url=$(curl_stub_url "$@")
     if [[ "${url}" == *"vpn-example.trycloudflare.com/" ]]; then printf '%s' "${edge_code}";
     elif [[ "${url}" == "http://127.0.0.1:${PANEL_PORT}/" || "${url}" == "http://127.0.0.1:${IN_PORT}/" ]]; then printf '404';
     else printf '200'; fi
@@ -139,7 +165,7 @@ wait_url "https://vpn-example.trycloudflare.com" \
   || bad "wait_url rejected the changed hostname"
 printf 'Requesting new quick Tunnel\nhttps://vpn-example.trycloudflare.com\n' > "${TLOG}"
 curl() {
-  local url="${@: -1}"
+  local url; url=$(curl_stub_url "$@")
   if [[ "${url}" == "http://127.0.0.1:${PANEL_PORT}/" || "${url}" == "http://127.0.0.1:${IN_PORT}/" || "${url}" == *"vpn-example.trycloudflare.com/" ]]; then printf '404'; else printf '200'; fi
 }
 
@@ -228,7 +254,11 @@ check_not "logrotate has no create (copytruncate keeps the inode)" "${LR}" "crea
   && ok "rotation config written whether or not logrotate exists" || bad "logrotate without binary"
 touch "${TMP}/a-file"
 ( LOGROTATE_FILE="${TMP}/a-file/sui-vpn"; write_logrotate ) \
-  && ok "an unwritable logrotate place never fails an install" || bad "logrotate failure is fatal"
+  && bad "logrotate failure was hidden" || ok "write_logrotate reports an unwritable place exactly"
+( LOGROTATE_FILE="${TMP}/a-file/sui-vpn"; UPGRADE_APPLY=0; write_units ) >/dev/null 2>&1 \
+  && ok "an unwritable logrotate place never fails an ordinary install" || bad "logrotate best effort broke"
+( LOGROTATE_FILE="${TMP}/a-file/sui-vpn"; UPGRADE_APPLY=1; write_units ) >/dev/null 2>&1 \
+  && bad "self-update apply accepted a logrotate failure" || ok "self-update apply fails hard on logrotate"
 
 # Rotated-away logs: mode-600 caches stand in, a requested new tunnel
 # never falls back to the dead URL, and a wrong-shaped cache is ignored.
@@ -357,7 +387,7 @@ cf_api() {
 }
 curl() {
   local url="" a
-  for a in "$@"; do case "${a}" in https://*) url="${a}" ;; esac; done
+  url=$(curl_stub_url "$@")
   case "${url}" in
     *"ns-own/values/server:id"*)
       if [ "${CURL_MODE}" = "code-only" ]; then printf '\n404'; else printf '%s\n200' "${UUID1}"; fi ;;
@@ -482,6 +512,7 @@ cmd_restore() { echo "CALLED:restore:${1:-}"; }
 cmd_uninstall() { echo "CALLED:uninstall"; }
 cmd_version() { echo "CALLED:version"; }
 cmd_doctor() { echo "CALLED:doctor"; return 2; }
+cmd_update_filtersui() { echo "CALLED:update-filtersui"; }
 STATE="${TMP}/no-such-state.env"
 out=$(printf '3\n0\n' | cmd_menu 2>&1); code=$?
 check "menu runs status by number" "${out}" "CALLED:status"
@@ -501,7 +532,9 @@ check_not "menu has no Persian labels" "${out}" "نصب کامل"
 out=$(printf '18\n0\n' | cmd_menu 2>&1); code=$?
 check "menu runs doctor by number" "${out}" "CALLED:doctor"
 [ "${code}" = "0" ] && ok "a doctor warning does not end the menu" || bad "menu after doctor (${code})"
-check "menu range is 0-18" "$(printf '99\n0\n' | cmd_menu 2>&1)" "pick a number 0-18"
+check "menu range is 0-19" "$(printf '99\n0\n' | cmd_menu 2>&1)" "pick a number 0-19"
+out=$(printf '19\n0\n' | cmd_menu 2>&1)
+check "menu runs self-update by number" "${out}" "CALLED:update-filtersui"
 out=$(cmd_menu </dev/null 2>&1); code=$?
 [ "${code}" = "0" ] && ok "menu exits at once on EOF" || bad "menu on EOF (got ${code})"
 
@@ -523,6 +556,8 @@ dispatch_calls() {
     cmd_uninstall() { echo "uninstall"; }
     cmd_version() { echo "version"; }
     cmd_doctor() { echo "doctor"; }
+    cmd_update_filtersui() { echo "update-filtersui:$*"; }
+    cmd_upgrade_apply_v1() { echo "apply"; }
     cmd_help() { echo "help"; }
     set -- "$@"
     eval "$(sed -n '/^case "\${1:-menu}" in$/,$p' "${REPO}/install.sh")"
@@ -536,6 +571,7 @@ dispatch_calls() {
 [ "$(dispatch_calls 13)" = "version" ] && ok "dispatch: 13 runs version" || bad "dispatch: 13"
 [ "$(dispatch_calls version)" = "version" ] && ok "dispatch: version by name" || bad "dispatch: version by name"
 [ "$(dispatch_calls 18)" = "doctor" ] && [ "$(dispatch_calls doctor)" = "doctor" ] && ok "dispatch: 18 and doctor" || bad "dispatch: doctor"
+[ "$(dispatch_calls 19 --check)" = "update-filtersui:--check" ] && [ "$(dispatch_calls update-filtersui)" = "update-filtersui:" ] && ok "dispatch: 19 and update-filtersui" || bad "dispatch: update-filtersui"
 out=$(dispatch_calls bogus 2>&1); code=$?
 [ "${code}" = "1" ] && [ "${out}" = "help" ] && ok "dispatch: unknown arg prints help (stderr) and exits 1" || bad "dispatch: bogus (code ${code}, out ${out})"
 
@@ -552,9 +588,10 @@ source "${FN_TMP}"
 LATEST_VER="1.7.0"
 curl() {
   local url="" a
-  for a in "$@"; do case "${a}" in https://*) url="${a}" ;; esac; done
+  url=$(curl_stub_url "$@")
   case "${url}" in
     *api.github.com*) printf '{"tag_name":"v%s"}' "${LATEST_VER}" ;;
+    *127.0.0.1*) printf '200' ;;
     *) printf '' ;;
   esac
 }
@@ -796,7 +833,7 @@ echo "cloudflared version 2026.12.1 (built example)"
 '
 CFD_SHA=$(printf '%s' "${CFD_NEW_BODY}" | sha256sum | awk '{print $1}')
 curl() {
-  local out="" url="${@: -1}" prev=""
+  local out="" prev="" url; url=$(curl_stub_url "$@")
   local a; for a in "$@"; do [ "${prev}" = "-o" ] && out="${a}"; prev="${a}"; done
   case "${url}" in
     *api.github.com/repos/cloudflare/cloudflared*)
@@ -932,7 +969,7 @@ cf_api() {
 }
 curl() {
   local url="" a
-  for a in "$@"; do case "${a}" in https://*) url="${a}" ;; esac; done
+  url=$(curl_stub_url "$@")
   case "${url}" in
     *"values/server:id"*) printf '%s\n%s' "${GUARD_BODY}" "${GUARD_CODE}" ;;
     *"/workers/scripts/taken") printf '200' ;;
@@ -1056,7 +1093,7 @@ systemctl() { echo "systemctl $*" >> "${TMP}/upd_calls"; return 0; }
 PANEL_HTTP=200
 curl() {
   local url="" a
-  for a in "$@"; do case "${a}" in http*) url="${a}" ;; esac; done
+  url=$(curl_stub_url "$@")
   case "${url}" in
     *api.github.com*) printf '{"tag_name":"v%s"}' "${LATEST_VER}" ;;
     *127.0.0.1*) printf '%s' "${PANEL_HTTP}" ;;

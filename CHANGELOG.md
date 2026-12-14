@@ -5,6 +5,40 @@ Dates are in Asia/Tehran time.
 
 ## 2026-12-14
 
+- **Manual filtersui self-update (filtersui 1.6.0).** Menu 19 and
+  `update-filtersui [--check]` close a real gap: menu 1 only re-ran the
+  installed copy and menu 7 only updated s-ui + cloudflared. Only the
+  installed script may run it. The repo has no dependable tags/releases
+  yet, so main is the practical published line, resolved through the fixed
+  official GitHub API to one exact commit and downloaded only at that SHA
+  over HTTPS with no redirect, hard timeouts and size and decompression
+  caps, no operator URL and no pipe-to-shell; trust is GitHub over TLS
+  plus validation, with no independent signature. The tar is extracted by
+  hand (exact top, regular files/directories only, no links, devices,
+  traversal or duplicates, our modes), and the runtime and external-path
+  manifests, exact v1 contract, version and syntax are validated before
+  any downloaded code runs. Only a strictly higher numeric version may
+  proceed, binary pins are refused here, and an explicit `y` confirms the
+  version and short SHA (a root pipe is the operator's automation, not a
+  timer). One maintenance lock covers every mutating command. DB (SQLite
+  online backup, WAL included), state and the union of old and new
+  declared code and external paths are snapshotted with exact type and
+  unit state, a secret-free journal covers signals, lost SSH and power
+  cuts, timers are paused and activating oneshots drained, then the new
+  bundle's token-bound v1 apply imports and ships its code, writes atomic
+  units with hard errors, checks s-ui + cloudflared under the existing
+  policy, deploys a changed Worker only from the complete stored identity
+  through a non-interactive path, syncs once after it, and health-checks
+  what was running. Failure rolls declared paths back and retries the
+  previous Worker or KV only when they really changed; a live DB is not
+  blindly restored. Healthy panel/tunnels are not restarted unless a
+  binary or proven stale origin requires it, a stopped panel stays
+  stopped, panel-off, masked units, enable state and subscription identity
+  are preserved, secrets and Cloudflare identity stay off argv, the menu
+  execs the new code, and no timer or traffic path gains work. The
+  declared-path contract is a repository contract, not a root sandbox.
+  Older installs lack the option and need one last manual bundle.
+
 - **Doctor, tunnel-log rotation, oneshot ceilings (filtersui 1.5.0).**
   Three small-VPS hardening ideas, none of them in a traffic path.
   `filtersui doctor` (menu 18) is a manual, read-only, offline local

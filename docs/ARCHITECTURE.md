@@ -175,6 +175,22 @@ watchdog could together reach 640M RAM + 320M swap: the caps bound a
 runaway, they do not guarantee headroom on every 1 GB machine. The
 panel and cloudflared deliberately have no caps: they carry the traffic.
 
+### Manual self-update
+
+Menu 19 / `update-filtersui` is the only filtersui-code update path and
+is in no timer or traffic path. Only the installed script may run it. It
+resolves the fixed official repo's main to one exact commit, follows no
+redirect, validates the bounded archive, runtime and external-path
+manifests, exact v1 contract, version and syntax without running it,
+requires a higher version and an explicit `y`, snapshots the union of the
+old and new declarations, journals the update without secrets, pauses
+and drains our timers and oneshots, and delegates installation to the new
+bundle's token-bound internal `__upgrade-apply-v1`. The old code retains
+the lock, timers and rollback; an interrupted update is recovered from
+its journal on the next run. The manifests are a repository contract,
+not a root sandbox. See `docs/LEAKS_AND_UPDATES.md` for the full contract
+and honest limits.
+
 ### The menu (`filtersui`) and command dispatch
 
 Two names in PATH point at the same script: `sui-vpn` (the classic
@@ -203,10 +219,10 @@ first (`backup_before_change`, last 5 kept), so they are reversible.
 ### Version and banner
 
 `filtersui` has its own version: `FILTERSUI_VERSION` at the top of
-install.sh (semver, currently 1.5.0; PATCH for fixes, MINOR for new
+install.sh (semver, currently 1.6.0; PATCH for fixes, MINOR for new
 features, MAJOR for breaking changes). `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions, and the
-compact banner (`◈ filtersui v1.5.0`) is the last line of `show`,
+compact banner (`◈ filtersui v1.6.0`) is the last line of `show`,
 `status` and the SAVE block. The full banner (`print_banner`) is a
 funnel drawn with lines over a box whose width is computed from the
 version, so it stays aligned when the version grows.
