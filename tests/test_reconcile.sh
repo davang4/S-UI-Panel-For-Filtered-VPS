@@ -21,7 +21,7 @@ FN_TMP="${TMP}/fns.sh"; : > "${FN_TMP}"
 for fn in die valid_port_value load_state set_state load_db_ports \
           ship_runtime_scripts unit_file_state panel_tunnel_disabled \
           running_tunnel_origin ensure_tunnel_service \
-          reconcile_existing_install fix_db_bindings write_units backup_layout validate_backup_db \
+          reconcile_existing_install fix_db_bindings runtime_scripts_current write_logrotate write_units backup_layout validate_backup_db \
           _url_from_log tunnel_url panel_tunnel_url wait_url wait_panel_url \
           ensure_reconciled_tunnels; do
   extract_fn "${fn}" >> "${FN_TMP}"
@@ -38,6 +38,7 @@ PANEL_TUN_UNIT="${TMP}/sui-panel-tunnel.service"; SYNC_UNIT="${TMP}/sui-sync.ser
 TIMER_UNIT="${TMP}/sui-sync.timer"; PATH_UNIT="${TMP}/sui-sync.path"
 WATCHDOG_UNIT="${TMP}/sui-watchdog.service"; WATCHDOG_TIMER_UNIT="${TMP}/sui-watchdog.timer"
 PROC_ROOT="${TMP}/proc"
+LOGROTATE_FILE="${TMP}/logrotate.d/sui-vpn"
 DB_PANEL_PORT=0; DB_SUB_PORT=0; DB_IN_PORT=0
 touch "${DIR}/watchdog.py"
 

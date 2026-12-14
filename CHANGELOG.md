@@ -3,6 +3,56 @@
 All notable changes to this project, in reverse chronological order.
 Dates are in Asia/Tehran time.
 
+## 2026-12-14
+
+- **Doctor, tunnel-log rotation, oneshot ceilings (filtersui 1.5.0).**
+  Three small-VPS hardening ideas, none of them in a traffic path.
+  `filtersui doctor` (menu 18) is a manual, read-only, offline local
+  diagnosis: memory/swap/PSI/disk, binary versions, database vs state
+  vs unit vs running tunnel ports, loopback listeners, units and
+  timers, sync and watchdog freshness from systemd's own clock, log
+  sizes, and bounded neighbours (services at 20+ restarts since unit
+  load, the biggest processes by RSS). No network, no writes (the DB
+  is `mode=ro` plus `query_only`, port columns only, and a WAL without
+  `-shm` is skipped rather than risk creating one), every subprocess
+  at most five seconds with streamed capped output, no secret or
+  tunnel/subscription hostname/address/client name in the output
+  (unit and process names are shown), and exit 0/2/1 for pass/warnings/failure. It is in no timer,
+  sync, watchdog, Worker or request path and runs no update check.
+  Tunnel logs rotate by size (5 MB, three uncompressed copies,
+  `copytruncate`, mode 600, our two logs only, removed by uninstall),
+  made recoverable first: sync/watchdog/installer share timestamped
+  mode-600 caches (newer validated wins, pre-unit-start rejected,
+  requested tunnel falls back nowhere, restart waits are log-only;
+  legacy untimestamped caches are best-effort), so ordinary rotation
+  should blank no subscription and write no KV. Doctor listener
+  identity is the panel MainPID, not a process name. The sync and
+  watchdog oneshots get generous RAM/swap/task ceilings (256M/128M/64
+  and 384M/192M/64; combined bound 640M + 320M, not a headroom
+  guarantee), withheld with rotation over old/partial scripts; the
+  panel and cloudflared get none. MINOR, because doctor is a feature. No subscription
+  address, secret, Worker, KV, user or config change, and the
+  s-ui/cloudflared update policy is unchanged.
+
+## 2026-12-13
+
+- **Watchdog DNS-hang and dead-tunnel recovery (filtersui 1.4.1).**
+  urllib's timeout never covered DNS, so a black-holed resolver could
+  hang sequential probes and Telegram attempts to systemd's 240s
+  kill, losing unsaved failure counters every run. Probes, Telegram and
+  Cloudflare sync now use curl (already required) with a hard whole-transfer
+  deadline including DNS, a subprocess belt, URLs/secrets via stdin
+  only, capped alert attempts per run, and counters persisted
+  atomically before notification or restart. Repeated Cloudflare
+  "Tunnel not found" with a healthy local origin and unhealthy public
+  probe restarts only that tunnel without waiting out the threshold;
+  a recent rejection proves Cloudflare was reached, an old one still
+  passes the outbound gate so a true outage causes no churn and
+  recovery happens on the first tick after the network returns. No
+  panel/core restart, no extra healthy-run requests or state writes,
+  no subscription address change, and the s-ui/cloudflared update
+  policy is unchanged.
+
 ## 2026-12-12
 
 - **Leak reduction + always-check-updates (filtersui 1.4.0).** The

@@ -33,7 +33,7 @@ CFD_VERSION_REQ="${CFD_VERSION:-}"
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.4.0"
+FILTERSUI_VERSION="1.5.0"
 if [ -n "${SUI_VERSION:-}" ]; then
   SUI_URL="https://github.com/alireza0/s-ui/releases/download/v${SUI_VERSION}/s-ui-linux-amd64.tar.gz"
 else
@@ -98,6 +98,9 @@ TIMER_UNIT="/etc/systemd/system/sui-sync.timer"
 PATH_UNIT="/etc/systemd/system/sui-sync.path"
 WATCHDOG_UNIT="/etc/systemd/system/sui-watchdog.service"
 WATCHDOG_TIMER_UNIT="/etc/systemd/system/sui-watchdog.timer"
+# Our own logrotate config, for our two tunnel logs only. Overridable
+# only so tests never touch /etc.
+LOGROTATE_FILE="${SUI_LOGROTATE_FILE:-/etc/logrotate.d/sui-vpn}"
 # Overridable only so tests can prove running-process inspection without
 # touching a real process.
 PROC_ROOT="${SUI_PROC_ROOT:-/proc}"
@@ -659,16 +662,16 @@ ship_runtime_scripts() {
   # scripts are there. Otherwise copy the bundle's current ones in.
   if [ "${BUNDLE_DIR}" != "${DIR}" ]; then
     cp "${BUNDLE_DIR}/sync.py" "${BUNDLE_DIR}/sui_setup.py" \
-       "${BUNDLE_DIR}/watchdog.py" "${BUNDLE_DIR}/alerts.py" "${BUNDLE_DIR}/worker.js" \
-       "${BUNDLE_DIR}/tar-progress.sh" "${DIR}/" 2>/dev/null || return 1
+       "${BUNDLE_DIR}/watchdog.py" "${BUNDLE_DIR}/alerts.py" "${BUNDLE_DIR}/doctor.py" \
+       "${BUNDLE_DIR}/worker.js" "${BUNDLE_DIR}/tar-progress.sh" "${DIR}/" 2>/dev/null || return 1
   else
     local f
-    for f in sync.py sui_setup.py watchdog.py alerts.py worker.js tar-progress.sh; do
+    for f in sync.py sui_setup.py watchdog.py alerts.py doctor.py worker.js tar-progress.sh; do
       [ -f "${DIR}/${f}" ] || return 1
     done
   fi
   chmod 700 "${DIR}/sync.py" "${DIR}/sui_setup.py" "${DIR}/watchdog.py" "${DIR}/alerts.py" \
-            "${DIR}/tar-progress.sh"
+            "${DIR}/doctor.py" "${DIR}/tar-progress.sh"
 }
 
 unit_file_state() {
@@ -793,7 +796,8 @@ reconcile_existing_install() {
   set_state PANEL_PORT "${PANEL_PORT}"
   set_state SUB_PORT "${SUB_PORT}"
   set_state IN_PORT "${IN_PORT}"
-  ship_runtime_scripts || true
+  ship_runtime_scripts \
+    || echo "warning: current runtime scripts could not be shipped; keeping the installed scripts (write_units will withhold log rotation and oneshot caps if they are old)" >&2
   write_units
 }
 
@@ -836,7 +840,71 @@ print("panel bindings set to 127.0.0.1")
 PYEOF
 }
 
+runtime_scripts_current() {
+  # Log rotation and the oneshot caps are only safe over scripts that
+  # understand the timestamped shared tunnel cache. A partial upgrade
+  # or an old restored backup (ship_runtime_scripts failed, or the
+  # bundle is the restored tree itself) must keep working units, but
+  # must not gain rotation that its sync cannot survive.
+  grep -q 'filtersui-capability: timestamped-tunnel-cache-v1' \
+    "${DIR}/sync.py" 2>/dev/null \
+    && grep -q 'filtersui-capability: timestamped-tunnel-cache-v1' \
+    "${DIR}/watchdog.py" 2>/dev/null
+}
+
+write_logrotate() {
+  # Size-based rotation for our two tunnel logs only, written wherever
+  # the units are (re)written. cloudflared error spam on a bad night
+  # can otherwise grow a log without bound on a small disk.
+  #
+  # copytruncate, because systemd holds the log open with append: the
+  # inode, owner and mode stay, no restart and no signal is needed, and
+  # cloudflared keeps writing where it already is. The brief copy/truncate
+  # window can lose a few log lines, never traffic. Losing the hostname
+  # line itself was made recoverable first: sync, the watchdog and
+  # _url_from_log share timestamped mode-600 caches (the newer validated
+  # one wins, a cache from before the unit started is rejected, and a
+  # requested new tunnel falls back nowhere). Legacy untimestamped
+  # caches and a systemd that cannot answer are best-effort, not proof.
+  # If every cache were also lost, the watchdog sees an active tunnel
+  # with no hostname, counts it unhealthy and restarts it after its
+  # normal threshold: self-healing, at the price of one new hostname.
+  #
+  # 5M and three copies, uncompressed: at the threshold that is about
+  # 30 MB for both logs, no compression CPU on a tiny VPS, and the
+  # evidence stays readable. logrotate itself runs daily, so a burst
+  # can pass 5M before the next run; this bounds growth, it does not
+  # promise a hard ceiling. A rotation changes the log, so the path
+  # unit fires one sync, whose digest is unchanged: no KV writes.
+  #
+  # su root root because the install directory and logs are root-owned
+  # (often under a mode-700 home), which logrotate would otherwise skip
+  # as insecure. Mode 600: root's logrotate reads it, and the two paths
+  # can name a home directory nobody else needs. Best effort: no logrotate, or
+  # no directory to write in, must never fail an install -- the config
+  # is simply inert until logrotate exists, and doctor says so.
+  mkdir -p "$(dirname "${LOGROTATE_FILE}")" 2>/dev/null || return 0
+  printf '%s\n' \
+    "\"${TLOG}\" \"${PTLOG}\" {" \
+    "    su root root" \
+    "    size 5M" \
+    "    rotate 3" \
+    "    copytruncate" \
+    "    missingok" \
+    "    notifempty" \
+    "    nocompress" \
+    "}" > "${LOGROTATE_FILE}" 2>/dev/null || return 0
+  chmod 600 "${LOGROTATE_FILE}" 2>/dev/null || true
+  return 0
+}
+
 write_units() {
+  local runtime_current=0 sync_caps="" watchdog_caps=""
+  if runtime_scripts_current; then
+    runtime_current=1
+    sync_caps=$'MemoryMax=256M\nMemorySwapMax=128M\nTasksMax=64'
+    watchdog_caps=$'MemoryMax=384M\nMemorySwapMax=192M\nTasksMax=64'
+  fi
   cat > "${PANEL_UNIT}" <<EOF
 [Unit]
 Description=s-ui panel (sui-vpn, localhost only)
@@ -895,6 +963,18 @@ After=network-online.target sui-tunnel.service
 Type=oneshot
 WorkingDirectory=${DIR}
 ExecStart=/usr/bin/python3 ${DIR}/sync.py
+TimeoutStartSec=180
+# A generous ceiling, not a throttle. A healthy sync is one Python
+# process (tens of MB) plus one sequential curl at a time; 256M leaves
+# several times that for a large client list or panel routing, while a
+# runaway sync is bounded inside its own cgroup rather than growing
+# without limit beside the panel, the tunnels and SSH. The timer
+# simply retries a minute later. Page cache is reclaimable, so this
+# does not slow a healthy run. No CPU weight change: sync speed stays.
+# A 128M swap ceiling (half the RAM ceiling) is still generous for a
+# tens-of-MB healthy run under pressure, but a runaway cannot simply
+# move its whole excess into swap. Caps appear only with current scripts.
+${sync_caps}
 EOF
   cat > "${TIMER_UNIT}" <<EOF
 [Unit]
@@ -939,9 +1019,23 @@ ExecStart=/usr/bin/python3 ${DIR}/watchdog.py
 Nice=10
 CPUWeight=20
 IOWeight=20
-# Worst case: 2 shows (5s) + 4 checks (14s) + gate (5s) + one restart
-# (30s) + hostname wait (46s) + one sync (60s) = about 165s.
+# Every network operation is hard-bounded including DNS (curl
+# --max-time plus a subprocess belt; Telegram attempts capped per
+# run). Worst case about 196s: shows, checks, gate, capped alerts,
+# one restart, hostname wait, one sync.
 TimeoutStartSec=240
+# The same generous-ceiling idea as sui-sync, sized for what this unit
+# actually contains: the watchdog runs sync.py as its own child after a
+# restart, so this cgroup must hold watchdog + sync + one curl at once.
+# 384M is several times a healthy run of all three, yet still a bound
+# on a runaway; an OOM-killed run is retried
+# by the timer two minutes later, with its counters already persisted.
+# The panel and cloudflared deliberately get no caps at all: they carry
+# the traffic, and a ceiling there could kill working connections.
+# A 192M swap ceiling likewise. Honest bound: a separate sync plus this
+# unit could together reach 640M RAM + 320M swap, so the caps bound a
+# runaway; they do not guarantee headroom on every 1 GB machine.
+${watchdog_caps}
 # Root + NoNewPrivileges still talks to systemd over D-Bus; no setuid
 # helper is involved. PrivateTmp does not hide the install directory.
 NoNewPrivileges=true
@@ -961,6 +1055,14 @@ Unit=sui-watchdog.service
 [Install]
 WantedBy=timers.target
 EOF
+  fi
+  if [ "${runtime_current}" = "1" ]; then
+    write_logrotate
+  else
+    # An old restored/partial tree: remove our rotation config rather
+    # than rotate logs its sync cannot recover from, and say so.
+    rm -f "${LOGROTATE_FILE}" 2>/dev/null || true
+    echo "warning: installed sync/watchdog are not current; log rotation and oneshot caps withheld until a full install/update ships them" >&2
   fi
   systemctl daemon-reload
 }
@@ -1001,20 +1103,87 @@ backup_before_change() {
 }
 
 _url_from_log() {
-  [ -f "$1" ] || return 1
-  python3 - "$1" <<'PYEOF'
-import os, re, sys
-size = os.path.getsize(sys.argv[1])
-with open(sys.argv[1], "rb") as f:
-    f.seek(max(0, size - 262144))
-    text = f.read(262144).decode(errors="replace")
+  # _url_from_log LOG [log-only]
+  # The tunnel URL from a bounded log tail, marker-aware exactly like
+  # sync and the watchdog. log-only is for waits after a restart: only
+  # fresh log evidence counts, never a cache (an older cache different
+  # from the pre-restart URL would otherwise be accepted as "new").
+  # Otherwise (show/status), when the log has no evidence either way,
+  # the newer strictly validated sync/watchdog cache wins; legacy
+  # timestamps are 0, an exact tie keeps the watchdog, and a
+  # timestamped cache from clearly before the unit started is rejected
+  # (fallback-only bounded systemctl; if systemd cannot answer, the
+  # timestamps alone decide). A requested new tunnel never falls back.
+  python3 - "$1" "${2:-}" <<'PYEOF'
+import json, os, re, subprocess, sys, time
+log, mode = sys.argv[1], sys.argv[2]
+text = ""
+try:
+    size = os.path.getsize(log)
+    with open(log, "rb") as f:
+        f.seek(max(0, size - 262144))
+        text = f.read(262144).decode(errors="replace")
+except OSError:
+    pass
 idx = text.rfind("Requesting new quick Tunnel")
 seg = text[idx:] if idx >= 0 else text
 urls = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", seg)
-print(urls[-1] if urls else "")
+if urls:
+    print(urls[-1]); raise SystemExit(0)
+if idx >= 0 or mode == "log-only":
+    print(""); raise SystemExit(0)
+tunnel = {"tunnel.log": "vpn", "panel-tunnel.log": "panel"}.get(
+    os.path.basename(log))
+if not tunnel:
+    print(""); raise SystemExit(0)
+host_re = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com")
+def cached(name):
+    path = os.path.join(os.path.dirname(log), name)
+    try:
+        if os.path.getsize(path) > 4 * 1024 * 1024:
+            return {}
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+def evidence(value):
+    if isinstance(value, bool):
+        return 0
+    try:
+        at = max(0, int(value))
+    except Exception:
+        return 0
+    return at if at <= int(time.time()) + 300 else 0
+candidates = []
+item = cached("watchdog-state.json").get(tunnel)
+if isinstance(item, dict):
+    url = item.get("url")
+    if (isinstance(url, str) and url.startswith("https://")
+            and host_re.fullmatch(url[8:])):
+        candidates.append((evidence(item.get("url_at")), 1, url))
+data = cached("sync-state.json")
+host = data.get(tunnel + "_host")
+if isinstance(host, str) and host_re.fullmatch(host):
+    candidates.append((evidence(data.get(tunnel + "_host_at")), 0,
+                       "https://" + host))
+if candidates and any(at for at, _, _ in candidates):
+    unit = "sui-tunnel" if tunnel == "vpn" else "sui-panel-tunnel"
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", unit, "-p", "ActiveEnterTimestamp",
+             "--value", "--timestamp=unix"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+            check=False).stdout.strip()
+        started = int(out)
+    except Exception:
+        started = 0
+    if started > 0:
+        candidates = [c for c in candidates
+                      if not c[0] or started <= c[0] + 2]
+print(max(candidates)[2] if candidates else "")
 PYEOF
 }
-
 tunnel_url() { _url_from_log "${TLOG}"; }
 
 panel_tunnel_url() { _url_from_log "${PTLOG}"; }
@@ -1023,7 +1192,7 @@ wait_url() {
   # wait_url [OLD_URL] — with OLD_URL, the old log hostname never counts.
   local i u old="${1:-}"
   for i in $(seq 1 45); do
-    u=$(tunnel_url)
+    u=$(_url_from_log "${TLOG}" log-only)
     [ -n "${u}" ] && [ "${u}" != "${old}" ] && return 0
     sleep 1
   done
@@ -1033,7 +1202,7 @@ wait_url() {
 wait_panel_url() {
   local i u old="${1:-}"
   for i in $(seq 1 45); do
-    u=$(panel_tunnel_url)
+    u=$(_url_from_log "${PTLOG}" log-only)
     [ -n "${u}" ] && [ "${u}" != "${old}" ] && return 0
     sleep 1
   done
@@ -2265,7 +2434,7 @@ cmd_install() {
   echo "waiting for tunnel URL (up to 45s)..."
   if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
     wait_url "${old_vpn_url}" || echo "new URL not ready yet; check again with: sudo bash install.sh show"
-  else
+  elif [ -z "${old_vpn_url}" ]; then
     wait_url || echo "URL not ready yet; check again with: sudo bash install.sh show"
   fi
   if [ "${panel_was_off}" = "1" ]; then
@@ -2276,7 +2445,7 @@ cmd_install() {
     echo "waiting for panel tunnel URL (up to 45s)..."
     if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
       wait_panel_url "${old_panel_url}" || echo "new panel URL not ready yet; check again with: sudo bash install.sh show"
-    else
+    elif [ -z "${old_panel_url}" ]; then
       wait_panel_url || echo "Panel URL not ready yet; check again with: sudo bash install.sh show"
     fi
   fi
@@ -2414,7 +2583,7 @@ cmd_panel_on() {
   echo "waiting for panel tunnel URL (up to 45s)..."
   if [ "${ENSURE_TUNNEL_STARTED:-0}" = "1" ]; then
     wait_panel_url "${old_panel_url}" || true
-  else
+  elif [ -z "${old_panel_url}" ]; then
     wait_panel_url || true
   fi
   pu=$(panel_tunnel_url)
@@ -2549,13 +2718,13 @@ update_cloudflared_binary() {
   if [ "${vpn_was}" = "1" ]; then
     systemctl restart sui-tunnel >/dev/null 2>&1 || healthy=0
     if [ "${healthy}" = "1" ]; then
-      { wait_url "${old_vpn}" && tunnel_answers "$(tunnel_url)" vpn; } || healthy=0
+      { wait_url "${old_vpn}" && tunnel_answers "$(_url_from_log "${TLOG}" log-only)" vpn; } || healthy=0
     fi
   fi
   if [ "${healthy}" = "1" ] && [ "${panel_was}" = "1" ]; then
     systemctl restart sui-panel-tunnel >/dev/null 2>&1 || healthy=0
     if [ "${healthy}" = "1" ]; then
-      { wait_panel_url "${old_panel}" && tunnel_answers "$(panel_tunnel_url)" panel; } || healthy=0
+      { wait_panel_url "${old_panel}" && tunnel_answers "$(_url_from_log "${PTLOG}" log-only)" panel; } || healthy=0
     fi
   fi
   if [ "${healthy}" != "1" ]; then
@@ -3044,6 +3213,7 @@ cmd_uninstall() {
   systemctl disable --now sui-tunnel >/dev/null 2>&1 || true
   systemctl disable --now sui-panel >/dev/null 2>&1 || true
   rm -f "${PANEL_UNIT}" "${TUN_UNIT}" "${PANEL_TUN_UNIT}" "${SYNC_UNIT}" "${TIMER_UNIT}" "${PATH_UNIT}" "${WATCHDOG_UNIT}" "${WATCHDOG_TIMER_UNIT}"
+  rm -f "${LOGROTATE_FILE}"
   systemctl daemon-reload
   rm -f "${PTLOG}"
   rm -rf "${DIR}"
@@ -3085,6 +3255,21 @@ cmd_version() {
   print_banner_compact
   echo "s-ui: $("${BIN}/sui" -v 2>/dev/null | head -1 || echo "(not installed)")"
   echo "cloudflared: $("${BIN}/cloudflared" --version 2>/dev/null | head -1 || echo "(not installed)")"
+}
+
+cmd_doctor() {
+  # Manual, read-only, offline diagnosis (doctor.py). Deliberately not
+  # load_state and no binary update check: doctor parses only
+  # the port keys itself, reports a missing install as a FAIL line
+  # instead of dying, contacts nothing, and changes nothing. It is in
+  # no timer and no traffic path. Exit: 0 pass, 2 warnings only, 1 fail.
+  need_root doctor
+  local script="${DIR}/doctor.py"
+  [ -f "${script}" ] || script="${BUNDLE_DIR}/doctor.py"
+  [ -f "${script}" ] \
+    || die "doctor.py not found; re-run install or update-sui from a current bundle"
+  SUI_DOCTOR_INSTALL_DIR="${DIR}" SUI_LOGROTATE_FILE="${LOGROTATE_FILE}" \
+    python3 "${script}"
 }
 
 cmd_menu() {
@@ -3131,6 +3316,7 @@ cmd_menu() {
     echo "15) alerts-test       Send alert tests"
     echo "16) alerts-status     Alert configuration status"
     echo "17) alerts-off        Turn alerts off"
+    echo "18) doctor            Read-only local diagnosis (offline, changes nothing)"
     echo " 0) exit"
     printf 'choice: '
     read -r choice || { echo ""; return 0; }
@@ -3153,8 +3339,9 @@ cmd_menu() {
       15|alerts-test) cmd_alerts_test ;;
       16|alerts-status) cmd_alerts_status ;;
       17|alerts-off) cmd_alerts_off ;;
+      18|doctor) cmd_doctor || true ;;
       help) cmd_help ;;
-      *) echo "invalid choice: '${choice}' — pick a number 0-17." ;;
+      *) echo "invalid choice: '${choice}' — pick a number 0-18." ;;
     esac
   done
 }
@@ -3184,6 +3371,8 @@ usage: bash install.sh <command>
   alerts-test    send alert tests
   alerts-status  alert configuration status (no secrets)
   alerts-off     turn alerts and the external cron off
+  doctor         manual read-only local diagnosis: resources, ports, units,
+                 neighbours (offline, changes nothing; exit 0/2/1)
   help           show this list
 EOF
 }
@@ -3207,6 +3396,7 @@ case "${1:-menu}" in
   15|alerts-test) cmd_alerts_test ;;
   16|alerts-status) cmd_alerts_status ;;
   17|alerts-off) cmd_alerts_off ;;
+  18|doctor) cmd_doctor ;;
   help) cmd_help ;;
   *) cmd_help >&2; exit 1 ;;
 esac

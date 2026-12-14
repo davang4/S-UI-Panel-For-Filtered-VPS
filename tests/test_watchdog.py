@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Watchdog tests: recovery without churn, and a calm healthy run."""
 
+import json
 import os
 import sys
 import tempfile
@@ -42,6 +43,11 @@ class Fake:
         self.alert_error = False
         self.alert_result = {"telegram": True}
         self.alert_attempts = []
+        self.not_found = {}
+        self.not_found_calls = []
+        self.saves = []
+        self.unit_start_value = None
+        self.unit_start_calls = []
 
     def status(self, url, timeout):
         self.calls.append((url, timeout))
@@ -75,7 +81,7 @@ class Fake:
             self.alerts.append((subject, text))
         return dict(self.alert_result)
 
-    def make(self, state=None, now=1_000_000, env=None, with_alerts=False, sync_state_path="/nonexistent/sync-state.json"):
+    def make(self, state=None, now=1_000_000, env=None, with_alerts=False, sync_state_path="/nonexistent/sync-state.json", state_saver=None):
         return watchdog.Watchdog(
             env=dict(ENV) if env is None else env,
             state=state or watchdog.default_state(),
@@ -93,6 +99,11 @@ class Fake:
             alert_fn=self.alert if with_alerts else None,
             alerts_config={"enabled": True, "label": "example"} if with_alerts else {},
             sync_state_path=sync_state_path,
+            state_saver=state_saver,
+            not_found_fn=lambda path: (self.not_found_calls.append(path),
+                                       self.not_found.get(path))[1],
+            unit_start_fn=lambda unit: (self.unit_start_calls.append(unit),
+                                        self.unit_start_value)[1],
         )
 
 
@@ -246,7 +257,11 @@ class WatchdogTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 5)
             watchdog.restart_service("sui-tunnel")
             self.assertEqual(run.call_args.kwargs["timeout"], 30)
-        worst = 2 * 5 + 2 * (watchdog.LOCAL_TIMEOUT + watchdog.PUBLIC_TIMEOUT) + watchdog.GATE_TIMEOUT + watchdog.SYSTEMCTL_RESTART_TIMEOUT + 46 + watchdog.SYNC_TIMEOUT
+        # +2s subprocess belt per curl, capped Telegram attempts.
+        worst = (2 * 5 + 2 * (watchdog.LOCAL_TIMEOUT + 2 + watchdog.PUBLIC_TIMEOUT + 2)
+                 + watchdog.GATE_TIMEOUT + 2 + watchdog.SYSTEMCTL_RESTART_TIMEOUT
+                 + 46 + watchdog.SYNC_TIMEOUT
+                 + watchdog.MAX_ALERT_ATTEMPTS_PER_RUN * 7)
         self.assertLess(worst, 240)
 
     def test_state_has_no_hostname_or_secret_path(self):
@@ -449,6 +464,202 @@ class WatchdogTests(unittest.TestCase):
         fake.make(state, now=1_000_120).run()
         fake.make(state, now=1_000_240, with_alerts=True).run()
         self.assertTrue(any("VPN tunnel down" in x[0] for x in fake.alerts))
+
+    def test_probe_is_hard_bounded_including_dns_and_secret_off_argv(self):
+        import subprocess as sp
+        done = mock.Mock(stdout="404", returncode=0)
+        with mock.patch.object(watchdog.subprocess, "run", return_value=done) as run:
+            self.assertEqual(watchdog.http_status(
+                "https://x.trycloudflare.com/example/login", 5), 404)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "curl")
+        self.assertIn("--max-time", argv)  # covers DNS, unlike urllib
+        self.assertNotIn("example", " ".join(argv), "secret path off argv")
+        self.assertIn("example", run.call_args.kwargs["input"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+        with mock.patch.object(watchdog.subprocess, "run",
+                               side_effect=sp.TimeoutExpired("curl", 7)):
+            self.assertEqual(watchdog.http_status("https://x.example/", 5), 0)
+
+    def test_hanging_curl_is_killed_by_subprocess_belt(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_curl = Path(tmp) / "curl"
+            fake_curl.write_text(f"#!{sys.executable}\nimport time; time.sleep(30)\n"); fake_curl.chmod(0o755)
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                self.assertEqual(watchdog.http_status("https://x.example/", 1), 0)
+            self.assertLess(time.monotonic() - started, 6)
+
+    def test_failure_counter_survives_kill_during_alert(self):
+        fake = Fake(); fake.public_vpn = 530; fake.gate = 0
+        state = watchdog.default_state(); state["vpn"]["failures"] = 2
+        state["alerts"]["tunnel_vpn"]["failures"] = 1
+        fake.alert = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            wd = fake.make(state, with_alerts=True,
+                           state_saver=lambda st: watchdog.save_state(st, path))
+            wd.alert_fn = fake.alert
+            with self.assertRaises(KeyboardInterrupt):
+                wd.run()
+            saved = watchdog.load_state(path)
+        self.assertEqual(saved["vpn"]["failures"], 3,
+                         "counter persisted before notification")
+        self.assertEqual(saved["alerts"]["outbound"]["pending_kind"], "down")
+
+    def test_tunnel_not_found_parser_safeguards(self):
+        line = ("2026-12-12T16:3{}:00Z ERR Register tunnel error "
+                'error="Unauthorized: Tunnel not found"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.log")
+            Path(path).write_text("".join(line.format(i) for i in range(2)))
+            self.assertIsNone(watchdog.tunnel_not_found_at(path), "too few")
+            Path(path).write_text(line.format(0) * 4)
+            self.assertIsNone(watchdog.tunnel_not_found_at(path),
+                              "one startup instant is not repeated")
+            Path(path).write_text("".join(line.format(i) for i in range(4)))
+            self.assertIsNotNone(watchdog.tunnel_not_found_at(path))
+            with open(path, "a") as h:
+                h.write("2026-12-12T16:40:00Z INF Registered tunnel connection\n")
+            self.assertIsNone(watchdog.tunnel_not_found_at(path),
+                              "registration after rejections wins")
+            with open(path, "a") as h:
+                h.write("Requesting new quick Tunnel\n")
+            self.assertIsNone(watchdog.tunnel_not_found_at(path),
+                              "old segment ignored")
+
+    def test_recent_tunnel_not_found_restarts_at_once_without_gate(self):
+        fake = Fake(); fake.public_vpn = 530; fake.gate = 0
+        fake.not_found["vpn.log"] = 1_000_000 - 120
+        fake.make(now=1_000_000).run()
+        self.assertEqual(fake.restarts, ["sui-tunnel"])
+        self.assertEqual(fake.syncs, 1)
+        self.assertNotIn(watchdog.CONNECTIVITY_URL, [u for u, _ in fake.calls],
+                         "recent rejection proves Cloudflare was reached")
+
+    def test_old_tunnel_not_found_no_churn_then_recovers_when_network_returns(self):
+        fake = Fake(); fake.public_vpn = 530; fake.gate = 0
+        fake.not_found["vpn.log"] = 1_000_000 - 7200
+        state = watchdog.default_state()
+        fake.make(state, now=1_000_000).run()
+        self.assertEqual(fake.restarts, [], "true outbound outage: no churn")
+        self.assertEqual(state["vpn"]["failures"], 3, "threshold kept")
+        fake.gate = 200
+        fake.make(state, now=1_000_120).run()
+        self.assertEqual(fake.restarts, ["sui-tunnel"],
+                         "first tick after network returns")
+
+    def test_healthy_run_reads_no_dead_log_and_writes_no_state(self):
+        fake = Fake(); state = watchdog.default_state()
+        state["vpn"].update(url=VPN_URL, url_at=999_000)
+        state["panel"].update(url=PANEL_URL, url_at=999_000)
+        fake.make(state, state_saver=fake.saves.append).run()
+        self.assertEqual(fake.not_found_calls, [])
+        self.assertEqual(fake.saves, [])
+        self.assertEqual(len(fake.calls), 4)
+
+    def test_alert_attempts_capped_per_run(self):
+        fake = Fake(); fake.alert_result = {"telegram": False}
+        state = watchdog.default_state()
+        for key in watchdog.ALERT_COMPONENTS:
+            state["alerts"][key].update(down=True, pending_kind="down",
+                                        pending_title=key, failures=2)
+        fake.local_vpn = 0; fake.local_panel = 0
+        fake.make(state, with_alerts=True).run()
+        self.assertLessEqual(len(fake.alert_attempts),
+                             watchdog.MAX_ALERT_ATTEMPTS_PER_RUN)
+
+    def test_real_curl_loopback_status_redirect_and_oversize(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302); self.send_header("Location", "/")
+                    self.end_headers(); return
+                body = b"x" * 5000
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            def log_message(self, *a): pass
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            self.assertEqual(watchdog.http_status(base + "/", 5), 200)
+            self.assertEqual(watchdog.http_status(base + "/redir", 5), 302)
+        finally:
+            srv.shutdown()
+
+    def test_state_write_error_does_not_abort_restart(self):
+        fake = Fake(); fake.public_vpn = 502
+        state = watchdog.default_state(); state["vpn"]["failures"] = 2
+        def bad(_st): raise OSError("disk full")
+        fake.make(state, state_saver=bad).run()
+        self.assertEqual(fake.restarts, ["sui-tunnel"])
+
+    def test_rotated_truncated_logs_use_the_cache_without_restart(self):
+        # Real files and the real marker-aware parser: logrotate
+        # copytruncate empties both logs of two healthy tunnels.
+        with tempfile.TemporaryDirectory() as tmp:
+            vpn_log = os.path.join(tmp, "tunnel.log")
+            panel_log = os.path.join(tmp, "panel-tunnel.log")
+            for path in (vpn_log, panel_log):
+                with open(path, "w"):
+                    pass
+            fake = Fake()
+            state = watchdog.default_state()
+            state["vpn"]["url"] = VPN_URL
+            state["panel"]["url"] = PANEL_URL
+            wd = fake.make(state)
+            wd.tunnel_log, wd.panel_log = vpn_log, panel_log
+            wd.url_state_fn = watchdog.tunnel_url_state
+            wd.run()
+            self.assertEqual(fake.restarts, [])
+            self.assertEqual(fake.syncs, 0)
+            self.assertIn(VPN_URL + "/", [u for u, _ in fake.calls])
+            self.assertEqual(state["vpn"]["url"], VPN_URL)
+
+    def test_newer_sync_cache_beats_dead_watchdog_cache(self):
+        # Tunnel restarted to B, sync confirmed B, watchdog missed it,
+        # log rotated: probing dead A must not restart healthy B.
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_path = os.path.join(tmp, "sync-state.json")
+            with open(sync_path, "w") as f:
+                json.dump({"vpn_host": "vpn-new-example.trycloudflare.com",
+                           "vpn_host_at": 999_990, "last_run": 999_990}, f)
+            fake = Fake(); fake.urls["vpn.log"] = None
+            state = watchdog.default_state()
+            state["vpn"].update(url=VPN_URL, url_at=999_000)
+            fake.make(state, sync_state_path=sync_path).run()
+            urls = [u for u, _ in fake.calls]
+            self.assertIn(VPN_NEW + "/", urls)
+            self.assertNotIn(VPN_URL + "/", urls)
+            self.assertEqual(fake.restarts, [])
+            self.assertEqual(state["vpn"]["url_at"], 999_990)
+
+    def test_unit_start_guard_and_legacy_cache(self):
+        fake = Fake(); fake.urls["vpn.log"] = None
+        fake.unit_start_value = 999_990
+        state = watchdog.default_state()
+        state["vpn"].update(url=VPN_URL, url_at=999_000)
+        fake.make(state).run()
+        self.assertNotIn(VPN_URL + "/", [u for u, _ in fake.calls])
+        self.assertEqual(state["vpn"]["url"], "")
+        # Legacy untimestamped: kept, and no systemctl call at all.
+        fake = Fake(); fake.urls["vpn.log"] = None
+        fake.unit_start_value = 999_990
+        state = watchdog.default_state(); state["vpn"]["url"] = VPN_URL
+        fake.make(state).run()
+        self.assertIn(VPN_URL + "/", [u for u, _ in fake.calls])
+        self.assertEqual(fake.unit_start_calls, [])
+
+    def test_healthy_log_path_makes_no_fallback_calls(self):
+        fake = Fake()
+        fake.make().run()
+        self.assertEqual(fake.unit_start_calls, [])
+        self.assertEqual(len(fake.calls), 4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -60,6 +60,8 @@ def make_env(tmp):
     sync.PTLOG = os.path.join(tmp, "panel-tunnel.log")
     sync.HASHFILE = os.path.join(tmp, "sync-state.json")
     sync.LOCKFILE = os.path.join(tmp, "sync.lock")
+    sync.WATCHDOG_STATE = os.path.join(tmp, "watchdog-state.json")
+    sync._unit_start = lambda unit: None
     return db
 
 
@@ -172,93 +174,62 @@ class MaskingTests(unittest.TestCase):
 
 
 class RetryTests(unittest.TestCase):
+    def _with(self, fake, fn):
+        real, real_sleep = sync._cf_http, time.sleep
+        sync._cf_http = fake
+        try:
+            return fn()
+        finally:
+            sync._cf_http, time.sleep = real, real_sleep
+
     def test_retries_transient_failure_then_succeeds(self):
         calls = {"n": 0}
-        real = urllib.request.urlopen
-
-        class Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self):
-                return b'{"success": true}'
-
-        def fake(req, timeout=30):
+        def fake(env, method, path, body=None):
             calls["n"] += 1
             if calls["n"] < 3:
-                raise urllib.error.URLError("boom")
-            return Resp()
-
-        real_sleep = time.sleep
-        time.sleep = lambda s: None  # backoff sleeps are not the test
-        urllib.request.urlopen = fake
-        try:
-            r = sync.cf_request({"CF_API_TOKEN": "x"}, "GET", "/ping",
-                                attempts=3)
-        finally:
-            urllib.request.urlopen = real
-            time.sleep = real_sleep
-        self.assertTrue(r["success"])
-        self.assertEqual(calls["n"], 3)
-
-    def test_403_is_not_retried(self):
-        calls = {"n": 0}
-
-        def fake(req, timeout=30):
-            calls["n"] += 1
-            raise urllib.error.HTTPError(
-                req.full_url, 403, "forbidden", {},
-                io.BytesIO(b'{"success": false, "errors":'
-                           b' [{"code": 1000, "message": "forbidden"}]}'))
-
-        real = urllib.request.urlopen
-        urllib.request.urlopen = fake
-        try:
-            r = sync.cf_request({"CF_API_TOKEN": "x"}, "GET", "/ping")
-        finally:
-            urllib.request.urlopen = real
-        self.assertFalse(r["success"])
-        self.assertEqual(calls["n"], 1)
+                raise OSError("boom")
+            return 200, {}, b'{"success": true}'
+        time.sleep = lambda s: None
+        r = self._with(fake, lambda: sync.cf_request(
+            {"CF_API_TOKEN": "x"}, "GET", "/ping", attempts=3))
+        self.assertTrue(r["success"]); self.assertEqual(calls["n"], 3)
 
     def test_client_errors_not_retried_and_retry_after_capped(self):
-        real, real_sleep = urllib.request.urlopen, time.sleep
-        sleeps = []
-        time.sleep = sleeps.append
-        try:
-            for status in (400, 401, 403, 404):
-                calls = {"n": 0}
-                def fake(req, timeout=None, status=status):
-                    calls["n"] += 1
-                    self.assertEqual(timeout, 15)
-                    raise urllib.error.HTTPError(
-                        req.full_url, status, "no", {},
-                        io.BytesIO(b'{"success": false, "errors": []}'))
-                urllib.request.urlopen = fake
-                r = sync.cf_request({"CF_API_TOKEN": "x"}, "GET", "/ping")
-                self.assertEqual((calls["n"], r["http_status"]), (1, status))
+        sleeps = []; time.sleep = sleeps.append
+        for status in (400, 401, 403, 404):
             calls = {"n": 0}
-            class Resp:
-                status = 200
-                def __enter__(self): return self
-                def __exit__(self, *a): return False
-                def read(self): return b'{"success": true}'
-            def flaky(req, timeout=None):
+            def fake(env, method, path, body=None, status=status):
                 calls["n"] += 1
-                if calls["n"] == 1:
-                    raise urllib.error.HTTPError(
-                        req.full_url, 429, "slow", {"Retry-After": "3600"},
-                        io.BytesIO(b'{"success": false, "errors": []}'))
-                return Resp()
-            urllib.request.urlopen = flaky
-            self.assertTrue(sync.cf_request(
-                {"CF_API_TOKEN": "x"}, "GET", "/ping")["success"])
-            self.assertEqual(sleeps, [sync.RETRY_AFTER_CAP_SECONDS])
-        finally:
-            urllib.request.urlopen, time.sleep = real, real_sleep
+                return status, {}, b'{"success": false, "errors": []}'
+            r = self._with(fake, lambda: sync.cf_request(
+                {"CF_API_TOKEN": "x"}, "GET", "/ping"))
+            self.assertEqual((calls["n"], r["http_status"]), (1, status))
+            time.sleep = sleeps.append
+        calls = {"n": 0}
+        def flaky(env, method, path, body=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 429, {"Retry-After": "3600"}, b'{"success": false}'
+            return 200, {}, b'{"success": true}'
+        time.sleep = sleeps.append
+        r = self._with(flaky, lambda: sync.cf_request(
+            {"CF_API_TOKEN": "x"}, "GET", "/ping"))
+        self.assertTrue(r["success"])
+        self.assertEqual(sleeps, [sync.RETRY_AFTER_CAP_SECONDS])
 
+    def test_cf_curl_is_bounded_and_token_off_argv(self):
+        from unittest import mock
+        done = mock.Mock(stdout=b"HTTP/1.1 200 OK\r\nRetry-After: 5\r\n\r\n{}")
+        with mock.patch.object(sync.subprocess, "run", return_value=done) as run:
+            status, headers, _ = sync._cf_http(
+                {"CF_API_TOKEN": "secret-token"}, "PUT", "/k", "a\nb")
+        self.assertEqual((status, headers["Retry-After"]), (200, "5"))
+        argv = run.call_args.args[0]
+        self.assertIn("--max-time", argv)
+        self.assertNotIn("secret-token", " ".join(argv))
+        self.assertIn(b"secret-token", run.call_args.kwargs["input"])
+        self.assertEqual(run.call_args.kwargs["timeout"],
+                         sync.CF_TIMEOUT_SECONDS + 2)
 
 class TunnelLogTests(unittest.TestCase):
     def test_bounded_tail_is_marker_aware(self):
@@ -574,6 +545,102 @@ class RunStateTests(unittest.TestCase):
         self.assertEqual(self.run_main([])[0], 0)
         self.assertEqual(self.requests, [])
         self.assertTrue(self.state()["sub_digests"])
+
+    def test_rotated_vpn_log_keeps_the_confirmed_host_and_writes_nothing(self):
+        # logrotate copytruncate: the active tunnel's log is suddenly
+        # empty. Absence of evidence keeps the last confirmed host, so
+        # the digest is unchanged and the path-unit sync writes no KV.
+        self.assertEqual(self.run_main([])[0], 0)
+        host = self.state()["vpn_host"]
+        self.assertTrue(host)
+        with open(sync.TLOG, "w"):
+            pass
+        with open(sync.PTLOG, "w"):
+            pass
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.requests, [], "rotation alone writes no KV")
+        self.assertEqual(self.state()["vpn_host"], host)
+        self.assertIsNone(self.state()["last_error"])
+
+    def test_new_vpn_request_without_url_never_reuses_the_dead_host(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        with open(sync.TLOG, "a") as f:
+            f.write("Requesting new quick Tunnel\n")
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertFalse(any(p.endswith("values/vpn:host")
+                             for p in self.paths("PUT")),
+                         "the dead host is not republished")
+        self.assertFalse(any("values/sub:" in p for p in self.paths()),
+                         "no subscription is rewritten or deleted")
+        self.assertIsNone(self.state()["vpn_host"],
+                          "the local cache is forgotten, so a later "
+                          "rotated log cannot resurrect it")
+        # And a hand-edited cache in the wrong shape is never trusted.
+        state = self.state()
+        state["vpn_host"] = "not-a-tunnel.example.invalid"
+        state["panel_host"] = "https://x.trycloudflare.com/evil"
+        with open(sync.HASHFILE, "w") as f:
+            json.dump(state, f)
+        with open(sync.TLOG, "w"):
+            pass
+        with open(sync.PTLOG, "w"):
+            pass
+        self.requests.clear()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertFalse(any("example.invalid" in str(body) or "evil" in str(body)
+                             for _, _, body in self.requests))
+
+    def test_newer_watchdog_cache_wins_and_keeps_evidence_time(self):
+        now = int(time.time())
+        with open(sync.TLOG, "w"):
+            pass
+        with open(sync.HASHFILE, "w") as f:
+            json.dump({"vpn_host": "dead-a.trycloudflare.com",
+                       "vpn_host_at": now - 1000}, f)
+        with open(sync.WATCHDOG_STATE, "w") as f:
+            json.dump({"vpn": {"url": "https://live-b.trycloudflare.com",
+                               "url_at": now - 10}}, f)
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.state()["vpn_host"], "live-b.trycloudflare.com")
+        self.assertEqual(self.state()["vpn_host_at"], now - 10,
+                         "fallback reuse never refreshes evidence time")
+
+    def test_lost_marker_unit_start_guard_rejects_dead_cache(self):
+        now = int(time.time())
+        with open(sync.TLOG, "w"):
+            pass
+        with open(sync.HASHFILE, "w") as f:
+            json.dump({"vpn_host": "dead-a.trycloudflare.com",
+                       "vpn_host_at": now - 1000}, f)
+        sync._unit_start = lambda unit: now - 10
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertIsNone(self.state()["vpn_host"])
+        self.assertFalse(any(p.endswith("values/vpn:host")
+                             for p in self.paths("PUT")))
+
+    def test_legacy_cache_kept_without_systemctl(self):
+        calls = []
+        sync._unit_start = lambda unit: calls.append(unit)
+        with open(sync.TLOG, "w"):
+            pass
+        with open(sync.HASHFILE, "w") as f:
+            json.dump({"vpn_host": "legacy.trycloudflare.com"}, f)
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.state()["vpn_host"], "legacy.trycloudflare.com")
+        self.assertEqual(calls, [])
+
+    def test_missing_cf_keys_still_clear_dead_cache(self):
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertGreater(self.state()["vpn_host_at"], 0)
+        with open(sync.TLOG, "a") as f:
+            f.write("Requesting new quick Tunnel\n")
+        with open(sync.STATE, "w") as f:
+            f.write("CF_ACCOUNT_ID=acct1\nKV_NAMESPACE_ID=ns1\n")
+        self.assertEqual(self.run_main([])[0], 1)
+        self.assertIsNone(self.state()["vpn_host"])
+        self.assertEqual(self.state()["vpn_host_at"], 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

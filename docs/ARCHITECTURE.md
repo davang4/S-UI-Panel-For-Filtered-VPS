@@ -121,6 +121,60 @@ Two more mechanisms keep the sync honest:
   the panel host is not repeated, and a failed KV write names the
   client by name, not by UUID.
 
+### Doctor, log rotation, and oneshot ceilings
+
+`doctor.py` (`filtersui doctor`, menu 18) is diagnosis, not part of the
+running system: manual only, offline, read-only, and in no timer, sync,
+watchdog, Worker or traffic path. It reads /proc, the three port keys
+of `state.env`, the port columns of the DB (`mode=ro` plus
+`query_only`, SQL-size-capped values, a WAL without `-shm` skipped
+with a warning; never `immutable`, which could miss committed WAL data),
+the tunnel unit files, each running cloudflared's loopback origin port
+(only that number, never the command line), `ss` listeners identified
+by sui-panel's MainPID (s-ui embeds the core; never by comm name), one bounded
+`systemctl show` for our units and one capped neighbour scan (200 loaded
+services, restart counts since unit load, so a warning never a failure),
+and the biggest processes by RSS. Watchdog freshness comes from
+systemd's monotonic exit/trigger timestamps plus CLOCK_MONOTONIC, never
+the state file's mtime — a healthy unchanged run writes nothing, so an
+old mtime is what health looks like. Thresholds are constants in the
+file, tuned for a roughly 1 GB VPS. Output is statuses, counts,
+versions, resource and port numbers, and process/unit names only.
+Exit 0 pass, 2 warnings only, 1 any failure.
+
+Tunnel logs rotate through `/etc/logrotate.d/sui-vpn` (mode 600),
+written wherever the units are (re)written and removed by uninstall:
+our two logs only, `size 5M`, `rotate 3`, `copytruncate`, `missingok`,
+`notifempty`, `nocompress`, `su root root`. The hostname line was made
+recoverable first: when a log has no evidence (rotated, missing, spam
+past the bounded tail), sync, the watchdog and `_url_from_log` choose
+the newer strictly validated timestamped cache across sync and watchdog
+(evidence time is never refreshed by reuse), reject a timestamped cache
+from clearly before the unit's ActiveEnterTimestamp (one bounded
+fallback-only systemctl call; if systemd cannot answer, timestamps
+alone decide), and fall back nowhere for a requested new tunnel.
+Legacy untimestamped caches (epoch 0) are kept for upgrade
+compatibility and are best-effort, not proof. Restart waits, including
+cloudflared-update health, are log-only. Normal timer runs with log
+evidence do no extra file or systemctl work; the watchdog stamps only a
+changed/legacy URL, so steady healthy runs still write no state. If
+every cache is lost or rejected, the watchdog counts an active tunnel
+with no hostname unhealthy and restarts it after its normal threshold.
+A rotation fires the path unit once; ordinarily the digest is unchanged
+and that sync writes no KV. logrotate runs daily, so 5M bounds growth
+rather than promising a ceiling, and a missing logrotate binary leaves
+the config inert (doctor warns) instead of failing an install. Old or
+partially shipped scripts gain neither rotation nor caps.
+
+Only the two oneshots carry resource ceilings: `sui-sync` 256M RAM /
+128M swap / 64 tasks, `sui-watchdog` 384M/192M/64 because its cgroup
+must also hold the sync child it runs after a restart, plus one curl.
+Both are several times a healthy run — a ceiling, not a throttle, with
+timeouts and priorities unchanged. Honestly, a separate sync plus the
+watchdog could together reach 640M RAM + 320M swap: the caps bound a
+runaway, they do not guarantee headroom on every 1 GB machine. The
+panel and cloudflared deliberately have no caps: they carry the traffic.
+
 ### The menu (`filtersui`) and command dispatch
 
 Two names in PATH point at the same script: `sui-vpn` (the classic
@@ -149,10 +203,10 @@ first (`backup_before_change`, last 5 kept), so they are reversible.
 ### Version and banner
 
 `filtersui` has its own version: `FILTERSUI_VERSION` at the top of
-install.sh (semver, currently 1.4.0; PATCH for fixes, MINOR for new
+install.sh (semver, currently 1.5.0; PATCH for fixes, MINOR for new
 features, MAJOR for breaking changes). `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions, and the
-compact banner (`◈ filtersui v1.4.0`) is the last line of `show`,
+compact banner (`◈ filtersui v1.5.0`) is the last line of `show`,
 `status` and the SAVE block. The full banner (`print_banner`) is a
 funnel drawn with lines over a box whose width is computed from the
 version, so it stays aligned when the version grows.

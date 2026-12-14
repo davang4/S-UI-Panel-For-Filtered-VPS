@@ -14,6 +14,7 @@ bash tests/test_updates.sh    # update policy: verified, rollback, change paths
 python3 tests/test_watchdog.py # watchdog recovery, cooldown, calm healthy run
 python3 tests/test_alerts.py
 python3 tests/test_sui_setup.py
+python3 tests/test_doctor.py   # doctor: fake VPS, no leaks, no writes, exit codes
 bash -n install.sh            # installer syntax
 ```
 
@@ -76,6 +77,22 @@ What is covered:
   restarts only the affected tunnel; cooldown, `panel-off`, bounded
   logs/cache, explicit 400/404/405 health, invalid ports, separate
   show/restart timeouts, and secret-free state.
+
+- `test_doctor.py` — a whole fake VPS: a healthy one passes with every
+  planted secret (state, DB, logs, sync state, command line) absent
+  from the output; a run changes no file, WAL database included;
+  warnings only exit 2 and name the crash-looping neighbour, failures
+  dominate at 1; port drift, a stranger on a public listener, stale
+  sync/watchdog, huge logs, missing tools, a missing install, and the
+  capped neighbour scan. Rotation safety lives with its owners:
+  `test_sync.py` (truncated logs keep the confirmed host and write no
+  KV, a requested tunnel never reuses the dead one), `test_watchdog.py`
+  (real truncated logs, cache, no restart), `test_install.sh` (cache
+  timestamped cache divergence/unit-start/log-only waits, legacy
+  caches, logrotate config/mode and uninstall, RAM/swap caps on the
+  oneshots only, partial-upgrade guard, menu/dispatch 18). Doctor also
+  covers listener PID identity, WAL-without-shm, malformed inputs,
+  boot grace, masked panel tunnel, and streamed/SQL caps.
 
 Add a test before changing the behaviour it covers.
 

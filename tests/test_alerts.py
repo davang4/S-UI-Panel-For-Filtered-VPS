@@ -21,7 +21,7 @@ class AlertTests(unittest.TestCase):
             calls.append((req.full_url, json.loads(req.data), timeout)); return Response()
         self.assertTrue(alerts.send_telegram(CONFIG, "down", opener))
         self.assertEqual(calls[0][1]["chat_id"], "123")
-        self.assertEqual(calls[0][2], 8)
+        self.assertEqual(calls[0][2], alerts.TIMEOUT)
         with mock.patch.object(alerts, "send_telegram", side_effect=RuntimeError):
             self.assertEqual(alerts.send_alert("s", "t", CONFIG), {"telegram": False})
         self.assertNotIn("test-token", alerts.status_text(CONFIG))

@@ -137,9 +137,14 @@ for fn in ("cmd_install", "cmd_deploy_worker", "cmd_sync_now", "cmd_alerts_setup
 assert "update_cloudflared_binary" in bodies["cmd_update_sui"]
 assert "--dry-run" in bodies["cmd_sync_now"]
 for fn in ("cmd_show", "cmd_status", "cmd_version", "cmd_backup", "cmd_panel_off",
-           "cmd_uninstall", "cmd_alerts_test", "cmd_alerts_status"):
+           "cmd_uninstall", "cmd_alerts_test", "cmd_alerts_status",
+           "cmd_doctor"):
     assert "check_and_update_binaries" not in bodies[fn], fn
 assert "--no-autoupdate" in src
+# Doctor is manual only: no unit, timer or path this installer writes
+# may run it, and it updates nothing.
+assert "doctor" not in bodies["write_units"], "doctor in a unit"
+assert "doctor.py" in bodies["cmd_doctor"]
 PYEOF
 grep -q 'compatibility_date.*2025-01-01' "${REPO}/alerts.py" \
   && grep -q 'compatibility_date' "${REPO}/docs/LEAKS_AND_UPDATES.md" \

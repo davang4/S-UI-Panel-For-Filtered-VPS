@@ -2,7 +2,14 @@
 
 Failures we have already hit in production, and what fixed them.
 Check `sudo bash install.sh status` first — it prints service states
-and the last tunnel log lines.
+and the last tunnel log lines. When the machine itself is the suspect
+(slow SSH, a shared VPS, a reboot nobody explained), `sudo filtersui
+doctor` is the local half: resources, port agreement, units, freshness,
+log sizes, crash-looping neighbours and the biggest processes, offline
+and read-only, with no secret or address in the output. A neighbour at
+hundreds of restarts since unit load, or one process resident in a
+third of the RAM, is a WARN naming it — the usual small-VPS story is
+not filtersui at all, and doctor changes nothing while you decide.
 
 ## The client connects, then immediately drops / never connects
 

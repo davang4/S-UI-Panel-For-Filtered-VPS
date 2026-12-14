@@ -63,6 +63,19 @@ CF_TIMEOUT_SECONDS = 15
 # Honour a server Retry-After, but never let one KV call stall a sync
 # (and the watchdog waiting on it) for minutes.
 RETRY_AFTER_CAP_SECONDS = 15
+# A cached hostname is trusted only in exactly this shape. State files
+# are ours and mode 600, but a hand edit or a half-corrupt file must
+# never be published to KV as if cloudflared had said it.
+HOSTNAME_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com")
+# filtersui-capability: timestamped-tunnel-cache-v1
+# install.sh looks for this marker (and the watchdog's) before it will
+# write log rotation or oneshot caps over a partial upgrade.
+WATCHDOG_STATE = os.path.join(DIR, "watchdog-state.json")
+TUNNEL_UNITS = {"vpn": "sui-tunnel", "panel": "sui-panel-tunnel"}
+# Cache and unit-start times are both whole seconds; only a unit start
+# clearly after the evidence proves the cache is from a prior process.
+UNIT_START_TOLERANCE_SECONDS = 2
 
 
 def _atomic_write_json(path, data):
@@ -138,6 +151,98 @@ def tunnel_hostname_state(logfile=None, tail_bytes=LOG_TAIL_BYTES):
 
 def tunnel_hostname(logfile=None):
     return tunnel_hostname_state(logfile)[0]
+
+
+def _confirmed_host(value):
+    """A previously confirmed tunnel hostname, or None.
+
+    Log rotation (copytruncate) and error spam can both leave an active
+    tunnel's log with no hostname in the bounded tail. That is absence
+    of evidence, not a dead tunnel, so the last hostname this sync
+    itself confirmed in KV stands -- but only in strict quick-tunnel
+    shape, and callers must never use it once a new tunnel has been
+    requested, when it belongs to a stopped process.
+    """
+    if isinstance(value, str) and HOSTNAME_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _evidence_at(value, now=None):
+    """A cache-evidence epoch, or 0 for legacy/corrupt/future values."""
+    at = max(0, _number(value))
+    now = int(time.time()) if now is None else int(now)
+    return at if at <= now + 300 else 0
+
+
+def _unit_start(unit):
+    """ActiveEnterTimestamp as epoch seconds, or None.
+
+    Fallback-only and bounded. No systemd (tests, a container), an old
+    systemctl without ``--timestamp=unix``, or an inactive unit all
+    return None and callers fall back to cache timestamps alone --
+    never to inventing a start time.
+    """
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", unit, "-p", "ActiveEnterTimestamp",
+             "--value", "--timestamp=unix"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=5, check=False).stdout.strip()
+        value = int(out)
+    except Exception:
+        return None
+    return value if value > 0 else None
+
+
+def _watchdog_cache(tunnel):
+    try:
+        if os.path.getsize(WATCHDOG_STATE) > 256 * 1024:
+            return None, 0
+        with open(WATCHDOG_STATE) as handle:
+            item = json.load(handle).get(tunnel)
+    except Exception:
+        return None, 0
+    if not isinstance(item, dict):
+        return None, 0
+    url = item.get("url")
+    host = url[8:] if isinstance(url, str) and url.startswith("https://") else None
+    host = _confirmed_host(host)
+    return (host, _evidence_at(item.get("url_at"))) if host else (None, 0)
+
+
+def _fallback_host(tunnel, prev):
+    """(host, evidence epoch) when the log has no evidence at all.
+
+    The newer strictly validated cache across sync and watchdog wins,
+    so a component that missed a tunnel restart cannot resurrect the
+    dead hostname the other already replaced. A legacy cache has no
+    timestamp (0): any timestamped cache beats it, and an exact tie
+    keeps the watchdog, as the installer always did. A timestamped
+    cache from before the unit clearly started belongs to a previous
+    process and is rejected; a legacy cache cannot be judged that way
+    and is kept for upgrade compatibility. The epoch returned is the
+    original log-evidence time, never refreshed by reuse.
+    """
+    own = _confirmed_host(prev.get(tunnel + "_host"))
+    candidates = []
+    if own:
+        candidates.append((_evidence_at(prev.get(tunnel + "_host_at")), 0, own))
+    host, at = _watchdog_cache(tunnel)
+    if host:
+        candidates.append((at, 1, host))
+    if not candidates:
+        return None, 0
+    if any(at for at, _, _ in candidates):
+        started = _unit_start(TUNNEL_UNITS[tunnel])
+        if started is not None:
+            candidates = [c for c in candidates
+                          if not c[0]
+                          or started <= c[0] + UNIT_START_TOLERANCE_SECONDS]
+    if not candidates:
+        return None, 0
+    at, _, host = max(candidates)
+    return host, at
 
 
 def panel_tunnel_enabled():
@@ -343,6 +448,50 @@ def _retry_after(headers):
     return max(0.0, min(value, RETRY_AFTER_CAP_SECONDS))
 
 
+def _curl_config_value(value):
+    return '"' + (value.replace("\\", "\\\\").replace('"', '\\"')
+                  .replace("\n", "\\n").replace("\r", "\\r")
+                  .replace("\t", "\\t")) + '"'
+
+
+def _cf_http(env, method, path, body=None):
+    """(status, headers, body bytes) with a hard deadline including DNS.
+
+    urllib's socket timeout does not cover getaddrinfo, so a black-holed
+    resolver could wedge a sync (and its lock) long after the watchdog
+    restarted a tunnel. curl --max-time plus a subprocess belt bounds
+    the whole transfer; token, URL and body go via stdin, never argv.
+    """
+    lines = [f"url = {_curl_config_value(CF_API + path)}",
+             f"request = {_curl_config_value(method)}",
+             "header = " + _curl_config_value(
+                 "Authorization: Bearer " + env["CF_API_TOKEN"])]
+    if body is not None:
+        text = body if isinstance(body, str) else body.decode()
+        lines.append(f"data-raw = {_curl_config_value(text)}")
+    result = subprocess.run(
+        ["curl", "-q", "-K", "-", "--silent", "--include", "--http1.1",
+         "--noproxy", "*", "--proto", "=https", "--max-redirs", "0",
+         "--connect-timeout", str(CF_TIMEOUT_SECONDS),
+         "--max-time", str(CF_TIMEOUT_SECONDS),
+         "--max-filesize", "1048576",
+         "--header", "Content-Type: text/plain",
+         "--header", "Expect:"],
+        input=("\n".join(lines) + "\n").encode(),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=CF_TIMEOUT_SECONDS + 2, check=False)
+    head, _, payload = result.stdout.partition(b"\r\n\r\n")
+    rows = head.decode(errors="replace").splitlines()
+    if not rows or not rows[0].startswith("HTTP/"):
+        raise OSError("no HTTP response")
+    status = int(rows[0].split()[1])
+    headers = {}
+    for row in rows[1:]:
+        if ":" in row:
+            k, v = row.split(":", 1); headers[k.strip().title()] = v.strip()
+    return status, headers, payload
+
+
 def cf_request(env, method, path, body=None, attempts=3):
     # One Cloudflare API call, retried with backoff only on transient
     # failure (network blip, 408, 429, 5xx). Other 4xx -- 400 (bad
@@ -354,45 +503,30 @@ def cf_request(env, method, path, body=None, attempts=3):
             "errors": [{"code": -1, "message": "no attempt made"}]}
     for attempt in range(attempts):
         delay = 2 * (attempt + 1)
-        req = urllib.request.Request(
-            CF_API + path,
-            method=method,
-            data=body.encode() if isinstance(body, str) else body,
-            headers={
-                "Authorization": f"Bearer {env['CF_API_TOKEN']}",
-                "Content-Type": "text/plain",
-            },
-        )
         try:
-            with urllib.request.urlopen(req, timeout=CF_TIMEOUT_SECONDS) as resp:
-                result = json.loads(resp.read().decode())
-                if not isinstance(result, dict):
-                    raise ValueError("Cloudflare reply is not an object")
-                result.setdefault("http_status",
-                                  int(getattr(resp, "status", 200) or 200))
-                return result
-        except urllib.error.HTTPError as e:
+            status, headers, payload = _cf_http(env, method, path, body)
             try:
-                last = json.loads(e.read().decode())
-                if not isinstance(last, dict):
-                    raise ValueError("Cloudflare reply is not an object")
+                result = json.loads(payload.decode())
+                if not isinstance(result, dict):
+                    raise ValueError
             except Exception:
-                last = {"success": False,
-                        "errors": [{"code": e.code, "message": str(e)}]}
-            last["success"] = False
-            last["http_status"] = int(e.code)
-            if 400 <= e.code < 500 and e.code not in (408, 429):
+                result = {"success": False, "errors": [
+                    {"code": status, "message": "unreadable reply"}]}
+            result.setdefault("http_status", status)
+            if status < 400:
+                return result
+            last = result; last["success"] = False; last["http_status"] = status
+            if 400 <= status < 500 and status not in (408, 429):
                 return last
-            retry_after = _retry_after(e.headers)
+            retry_after = _retry_after(headers)
             if retry_after is not None:
                 delay = retry_after
-        except Exception as e:  # URLError, timeout, bad JSON, ...
+        except Exception as e:
             last = {"success": False,
                     "errors": [{"code": -1, "message": str(e)}]}
         if attempt < attempts - 1:
             time.sleep(delay)
     return last
-
 
 def sub_key_path(ns, key):
     # A KV key is a URL path segment: percent-encode it. A client name
@@ -463,6 +597,9 @@ def _load_prev():
         state["panel_host_absent"] = raw["panel_host_absent"]
     if "last_run" in raw:
         state["last_run"] = max(0, _number(raw["last_run"]))
+    for key in ("vpn_host_at", "panel_host_at"):
+        if key in raw:
+            state[key] = _evidence_at(raw[key])
     return state
 
 
@@ -524,7 +661,26 @@ def main():
 def _run(args):
     env = load_state()
     prev = _load_prev()
-    hostname = args.hostname or tunnel_hostname()
+    vpn_awaiting = False
+    now = int(time.time())
+    if args.hostname:
+        hostname = args.hostname
+        hostname_at = (_evidence_at(prev.get("vpn_host_at"), now)
+                       if hostname == prev.get("vpn_host") else 0)
+    else:
+        # Same rule as the panel below: a new tunnel requested with no
+        # hostname yet publishes nothing (the cached host is dead),
+        # while a log with no evidence either way -- rotated away by
+        # logrotate, missing, or spam past the bounded tail -- uses
+        # the newer validated sync/watchdog cache (see _fallback_host),
+        # so rotation alone should not blank every subscription.
+        log_host, vpn_awaiting = tunnel_hostname_state(TLOG)
+        if vpn_awaiting:
+            hostname, hostname_at = None, 0
+        elif log_host:
+            hostname, hostname_at = log_host, now
+        else:
+            hostname, hostname_at = _fallback_host("vpn", prev)
     panel_enabled_bool = panel_tunnel_enabled()
     panel_enabled = "1" if panel_enabled_bool else "0"
     # A disabled panel tunnel, or one that has asked for a new tunnel
@@ -533,14 +689,17 @@ def _run(args):
     # A log with no evidence either way (missing, or spam past the
     # bounded tail) keeps the last confirmed hostname instead.
     panel_must_delete = False
+    panel_awaiting = False
     if not panel_enabled_bool:
-        panel_host, panel_must_delete = None, True
+        panel_host, panel_host_at, panel_must_delete = None, 0, True
     else:
-        log_host, awaiting = tunnel_hostname_state(PTLOG)
-        if awaiting:
-            panel_host, panel_must_delete = None, True
+        log_host, panel_awaiting = tunnel_hostname_state(PTLOG)
+        if panel_awaiting:
+            panel_host, panel_host_at, panel_must_delete = None, 0, True
+        elif log_host:
+            panel_host, panel_host_at = log_host, now
         else:
-            panel_host = log_host or prev.get("panel_host")
+            panel_host, panel_host_at = _fallback_host("panel", prev)
     ws_path = env.get("WS_PATH", "")
     if not ws_path.startswith("/"):
         ws_path = "/" + ws_path
@@ -625,10 +784,22 @@ def _run(args):
         print(f"hash: {digest}")
         return 1 if (clients_error or routes_error) else 0
 
+    state = dict(prev)
+    if vpn_awaiting or not hostname:
+        # A requested new tunnel, or fallback rejecting every cache,
+        # means the local VPN cache is dead. Forget it even when the
+        # Cloudflare keys below are missing, so a later rotated log
+        # cannot resurrect it. KV is untouched by this local clearing.
+        state.update(vpn_host=None, vpn_host_at=0)
     for key in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "KV_NAMESPACE_ID"):
         if not env.get(key):
             print(f"sync: missing {key} in state.env, cannot write KV")
-            save_run_state(prev, f"missing {key} in state.env")
+            if panel_awaiting or not panel_enabled_bool:
+                # No KV delete can be attempted; at least the dead local
+                # cache must not survive to a later rotated log. (With
+                # keys present, a failed delete keeps the host tracked.)
+                state.update(panel_host=None, panel_host_at=0)
+            save_run_state(state, f"missing {key} in state.env")
             return 1
     if not hostname:
         print("sync: no tunnel hostname yet; publishing panel/health only")
@@ -640,7 +811,6 @@ def _run(args):
     # is attempted, so one bad client cannot block the hosts, health,
     # routing or the other clients. The overall hash is stamped only
     # on a fully successful run.
-    state = dict(prev)
     sub_digests = dict(prev.get("sub_digests") or {})
     state["sub_digests"] = sub_digests
     errors = []
@@ -675,30 +845,33 @@ def _run(args):
         if args.force or prev.get("vpn_host") != hostname:
             if put(f"{ns}/values/vpn:host", hostname,
                    "KV PUT vpn:host failed"):
-                state["vpn_host"] = hostname
+                state.update(vpn_host=hostname, vpn_host_at=hostname_at)
                 print("sync: VPN host updated")
         else:
-            state["vpn_host"] = hostname
+            state.update(vpn_host=hostname, vpn_host_at=hostname_at)
     if panel_host:
         if (args.force or prev.get("panel_host") != panel_host
                 or prev.get("panel_host_absent")):
             if put(f"{ns}/values/panel:host", panel_host,
                    "KV PUT panel:host failed"):
-                state.update(panel_host=panel_host, panel_host_absent=False)
+                state.update(panel_host=panel_host,
+                             panel_host_at=panel_host_at,
+                             panel_host_absent=False)
                 # The address stays in panel-tunnel.log (and `show`); the
                 # journal only needs to know that it changed.
                 print("sync: panel host updated")
         else:
-            state.update(panel_host=panel_host, panel_host_absent=False)
+            state.update(panel_host=panel_host, panel_host_at=panel_host_at,
+                         panel_host_absent=False)
     elif args.force or (panel_must_delete and (
             prev.get("panel_host") or not prev.get("panel_host_absent"))):
         if delete(f"{ns}/values/panel:host", "KV DELETE panel:host failed"):
-            state.update(panel_host=None, panel_host_absent=True)
+            state.update(panel_host=None, panel_host_at=0, panel_host_absent=True)
             print("sync: panel host cleared")
     elif panel_must_delete:
-        state.update(panel_host=None, panel_host_absent=True)
+        state.update(panel_host=None, panel_host_at=0, panel_host_absent=True)
     else:
-        state["panel_host"] = None
+        state.update(panel_host=None, panel_host_at=0)
     if args.force or prev.get("panel_enabled") != panel_enabled:
         if put(f"{ns}/values/health:panel_enabled", panel_enabled,
                "KV PUT health:panel_enabled failed"):

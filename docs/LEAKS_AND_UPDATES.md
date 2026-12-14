@@ -190,7 +190,9 @@ cloudflared too), `deploy-worker`, `change-subdomain`, `restore`
 (a backup can carry old binaries), `panel-on`, `alerts-setup` and
 `alerts-off`, and a manual `sync-now` (not `--dry-run`). Read-only
 commands (`show`, `status`, `version`, `backup`, `alerts-test`,
-`alerts-status`), the 60-second sync timer, `panel-off` and
+`alerts-status`, and `doctor` — a manual, offline diagnosis that must
+not download or restart anything while it inspects), the 60-second sync
+timer, `panel-off` and
 `uninstall` do not: a health check must
 not restart tunnels, a timer must not upgrade a server unattended,
 turning the panel off must be immediate, and uninstalling must not

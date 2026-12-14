@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional Telegram alerts for filtersui (stdlib only).
+"""Optional Telegram alerts for filtersui (stdlib plus curl).
 
 Configuration lives in alerts.json beside this file, mode 600. Secrets are
 entered with hidden prompts on the server, never on a command line and
@@ -15,12 +15,13 @@ time -- never a tunnel hostname, subscription link, secret path, UUID or IP.
 import getpass
 import json
 import os
+import subprocess
 import sys
 import urllib.request
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(DIR, "alerts.json")
-TIMEOUT = 8
+TIMEOUT = 5
 
 
 def load_config(path=CONFIG):
@@ -73,20 +74,49 @@ def save_config(config, path=CONFIG):
     _atomic_write_json(path, config, sort_keys=True)
 
 
-def _post_json(url, payload, headers=None, opener=urllib.request.urlopen):
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json",
-                 "User-Agent": "filtersui-alerts/1.0", **(headers or {})},
-    )
-    with opener(request, timeout=TIMEOUT) as response:
-        response.read(1024)
-        return 200 <= int(response.status) < 300
+def _curl_config_value(value):
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def send_telegram(config, text, opener=urllib.request.urlopen):
+def _post_json(url, payload, headers=None, opener=None):
+    """One POST with a hard whole-transfer deadline.
+
+    urllib's timeout does not cover DNS (getaddrinfo), which hung
+    watchdog runs to systemd's kill on 2026-12-13; curl --max-time
+    covers DNS, connect, TLS and body, with the subprocess timeout as
+    a belt. URL (it carries the bot token) and body go through stdin
+    config, never argv. `opener` remains only as a test seam.
+    """
+    body = json.dumps(payload)
+    if opener is not None:
+        request = urllib.request.Request(
+            url, data=body.encode(), method="POST",
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "filtersui-alerts/1.0",
+                     **(headers or {})})
+        with opener(request, timeout=TIMEOUT) as response:
+            response.read(1024)
+            return 200 <= int(response.status) < 300
+    quoted_url, quoted_body = _curl_config_value(url), _curl_config_value(body)
+    if quoted_url is None or quoted_body is None or headers:
+        return False
+    result = subprocess.run(
+        ["curl", "-q", "-K", "-", "--silent", "--noproxy", "*",
+         "--proto", "=https", "--max-redirs", "0",
+         "--connect-timeout", str(TIMEOUT), "--max-time", str(TIMEOUT),
+         "--max-filesize", "4096", "--output", os.devnull,
+         "--write-out", "%{http_code}",
+         "--user-agent", "filtersui-alerts/1.0",
+         "--header", "Content-Type: application/json"],
+        input=f"url = {quoted_url}\ndata-raw = {quoted_body}\n",
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        timeout=TIMEOUT + 2, check=False)
+    return 200 <= int(result.stdout.strip() or 0) < 300
+
+
+def send_telegram(config, text, opener=None):
     if not isinstance(config, dict):
         return False
     token = config.get("telegram_token")

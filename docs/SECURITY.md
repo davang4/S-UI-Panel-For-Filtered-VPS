@@ -180,6 +180,14 @@ terminal, on demand, never in a persistent log.
   the client by name (not by UUID), and a panel-host change is logged
   without the hostname (the address is in `panel-tunnel.log` and
   `show`).
+- **Safe to paste:** `doctor`. It parses only the three port keys of
+  `state.env`, queries only the DB's port columns read-only, takes only
+  the loopback origin port from a running cloudflared, and reports a
+  recorded sync error as present or absent. Statuses, counts, versions,
+  resource and port numbers, and process/unit names are all it prints —
+  no secret, panel path, tunnel/subscription hostname or address, UUID,
+  client name, path or
+  command line. The tests plant secrets in every one of those places.
 - **Never printed:** the Cloudflare API token (read hidden at the
   prompt, stored only in `state.env` mode 600). The worker has no
   `console.log` at all, so nothing lands in Cloudflare's logs

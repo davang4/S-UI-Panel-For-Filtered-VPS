@@ -101,7 +101,7 @@ The resolved ports are saved in `~/sui-vpn/state.env`, so re-runs and
 | Installed | Untouched |
 |---|---|
 | `~/sui-vpn` (binaries, DB, state, logs) | Everything else on the server |
-| systemd units: `sui-panel`, `sui-tunnel`, `sui-panel-tunnel`, `sui-sync(.timer)`, `sui-watchdog(.timer)` | No firewall changes, no public ports |
+| systemd units: `sui-panel`, `sui-tunnel`, `sui-panel-tunnel`, `sui-sync(.timer)`, `sui-watchdog(.timer)`, plus one logrotate config for our two tunnel logs | No firewall changes, no public ports |
 | Cloudflare: one Worker (`sui-sub`), one KV namespace (`sui-sub`), one API token | Your domains, DNS, existing tunnels |
 | s-ui panel on `127.0.0.1:2095`, inbound on `127.0.0.1:10087` | — |
 
@@ -121,7 +121,7 @@ type the command name — and the menu comes back after each action
 until you pick 0. A number also works as a direct argument
 (`sudo filtersui 3` runs `status`), and the direct commands work too.
 The menu is in English, and `filtersui` has its own version
-(`FILTERSUI_VERSION`, currently 1.4.0) — `sudo filtersui version`
+(`FILTERSUI_VERSION`, currently 1.5.0) — `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions:
 
 ```bash
@@ -162,6 +162,7 @@ reversible.
 | `restore [file]` | Restore `~/sui-vpn` from a backup tarball and restart the services. With no file it lists the backups on this server (auto pre-change snapshots + manual backups, newest first, with date and size) and restores the one you pick by number; a path still works for a backup copied in from outside. On a fresh server, run `install` afterwards (it keeps the restored state). |
 | `uninstall` | Remove the install from the server (below). Asks first. |
 | `version` | Show the versions on this server: filtersui, s-ui, cloudflared. |
+| `doctor` | Manual, read-only, offline local diagnosis (menu 18): memory/swap/pressure/disk, binary versions, database vs state vs unit vs running tunnel ports, listeners, units and timers, sync and watchdog freshness, log sizes, and neighbours on a shared VPS (crash-looping services, the biggest processes). It contacts nothing, changes nothing, prints no secret or tunnel/subscription address or hostname (unit/process names are shown), and exits 0 (pass), 2 (warnings only) or 1 (a failure). |
 | `help` | Show the command list. |
 
 ### Users
@@ -212,6 +213,34 @@ log spam alone cannot restart a healthy tunnel. Only three consecutive public fa
 healthy local origin, and outbound Cloudflare connectivity together
 restart the affected tunnel and sync its new hostname. The panel/core
 are never touched, and `panel-off` stays off.
+
+`sudo filtersui doctor` is the local half of that picture, for when the
+machine itself feels wrong: one screen of PASS/WARN/FAIL evidence about
+resources, port agreement, units, freshness, log sizes and the other
+things sharing the VPS. It is manual only — in no timer, sync, watchdog,
+Worker or traffic path — makes no network connection, writes nothing
+(the database is opened read-only, for its port columns only), and its
+output carries no secret, tunnel/subscription hostname or address, or
+client name (unit and process names are shown, deliberately), so it is
+safe to paste when asking for help. It makes no speed claim; it simply
+cannot be in the way of a connection it never touches.
+
+The two tunnel logs rotate by size (`/etc/logrotate.d/sui-vpn`: 5 MB,
+three uncompressed copies, `copytruncate` so cloudflared is never
+restarted or signalled; mode 600). The hostname line was made
+recoverable first: sync, the watchdog and the installer share
+timestamped mode-600 caches — when a log has no evidence the newer
+validated cache wins, one from before the tunnel unit started is
+rejected, and a requested new tunnel falls back nowhere. Legacy
+untimestamped caches are best-effort. Waits after a restart accept
+fresh log evidence only, never a cache.
+logrotate runs daily, so a burst can pass 5 MB before the next run;
+this bounds growth, it is not a hard ceiling. The sync and watchdog
+oneshots also carry generous ceilings (sync 256 MB RAM + 128 MB swap;
+watchdog 384 + 192 MB, because it runs sync as its own child), so a
+runaway is bounded — together they could still reach 640 MB RAM +
+320 MB swap, so this is a bound, not a headroom guarantee. The panel and cloudflared
+have no caps at all.
 
 ### Optional Telegram alerts
 
@@ -266,7 +295,8 @@ orders work.
 sudo bash install.sh uninstall
 ```
 
-This stops and removes the four systemd units and deletes `~/sui-vpn`
+This stops and removes the systemd units and our logrotate config,
+and deletes `~/sui-vpn`
 from the server, and nothing else. The Cloudflare side stays — remove
 it by hand if you want it fully gone:
 

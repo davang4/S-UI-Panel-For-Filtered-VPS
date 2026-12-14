@@ -35,7 +35,7 @@ FN_TMP="${TMP}/fns.sh"
 : > "${FN_TMP}"
 for fn in die valid_port_value validate_ports set_state fix_db_bindings wait_panel backup_layout load_db_ports ship_runtime_scripts unit_file_state \
           panel_tunnel_disabled running_tunnel_origin ensure_tunnel_service \
-          reconcile_existing_install sync_state_info panel_port_squatter run_checks backup_before_change write_units \
+          reconcile_existing_install sync_state_info panel_port_squatter run_checks backup_before_change runtime_scripts_current write_logrotate write_units \
           _url_from_log tunnel_url panel_tunnel_url wait_url wait_panel_url ensure_reconciled_tunnels vpn_healthy_code validate_backup_db server_code \
           local_client_uuids panel_sub_secret kv_get_value \
           find_own_namespace worker_own_namespace guard_namespace_owner; do
@@ -67,6 +67,7 @@ TIMER_UNIT="${TMP}/sui-sync.timer"
 PATH_UNIT="${TMP}/sui-sync.path"
 WATCHDOG_UNIT="${TMP}/sui-watchdog.service"
 WATCHDOG_TIMER_UNIT="${TMP}/sui-watchdog.timer"
+LOGROTATE_FILE="${TMP}/logrotate.d/sui-vpn"
 PROC_ROOT="${TMP}/proc"
 DB_PANEL_PORT=0; DB_SUB_PORT=0; DB_IN_PORT=0
 BUNDLE_DIR="${TMP}/bundle"
@@ -196,6 +197,93 @@ check "path unit watches the panel tunnel log" "$(cat "${PATH_UNIT}")" "PathChan
 check "path unit triggers the sync service" "$(cat "${PATH_UNIT}")" "Unit=sui-sync.service"
 check "timer still written" "$(ls "${TIMER_UNIT}" 2>/dev/null)" "${TIMER_UNIT}"
 
+# ---- oneshot resource caps + tunnel log rotation ----
+cp "${REPO}/sync.py" "${REPO}/watchdog.py" "${DIR}/"
+write_units
+check "sync has a generous memory ceiling" "$(cat "${SYNC_UNIT}")" "MemoryMax=256M"
+check "sync has a task ceiling" "$(cat "${SYNC_UNIT}")" "TasksMax=64"
+check "sync timeout unchanged" "$(cat "${SYNC_UNIT}")" "TimeoutStartSec=180"
+check "watchdog ceiling covers its sync child" "$(cat "${WATCHDOG_UNIT}")" "MemoryMax=384M"
+check "sync swap ceiling" "$(cat "${SYNC_UNIT}")" "MemorySwapMax=128M"
+check "watchdog swap ceiling" "$(cat "${WATCHDOG_UNIT}")" "MemorySwapMax=192M"
+check "watchdog has a task ceiling" "$(cat "${WATCHDOG_UNIT}")" "TasksMax=64"
+check "watchdog timeout unchanged" "$(cat "${WATCHDOG_UNIT}")" "TimeoutStartSec=240"
+if grep -q 'MemoryMax\|TasksMax\|CPUWeight\|Nice=' "${PANEL_UNIT}" "${TUN_UNIT}" "${PANEL_TUN_UNIT}"; then
+  bad "traffic units must carry no caps"
+else
+  ok "panel and cloudflared units carry no caps at all"
+fi
+check_not "sync priority is not lowered" "$(cat "${SYNC_UNIT}")" "CPUWeight"
+LR="$(cat "${LOGROTATE_FILE}")"
+check "logrotate names the VPN log" "${LR}" "\"${TLOG}\""
+check "logrotate names the panel log" "${LR}" "\"${PTLOG}\""
+for directive in "su root root" "size 5M" "rotate 3" "copytruncate" "missingok" "notifempty" "nocompress"; do
+  check "logrotate: ${directive}" "${LR}" "${directive}"
+done
+check_not "logrotate has no create (copytruncate keeps the inode)" "${LR}" "create"
+[ "$(stat -c %a "${LOGROTATE_FILE}")" = "600" ] && ok "logrotate config is 600" || bad "logrotate mode"
+[ "$(grep -c 'sui-vpn' "${LOGROTATE_FILE}")" = "1" ] && ok "logrotate covers our two logs in one block only" || bad "logrotate scope"
+# No logrotate binary is ever consulted, and an unwritable place is inert.
+( LOGROTATE_FILE="${TMP}/no-binary/sui-vpn"; write_logrotate && [ -f "${LOGROTATE_FILE}" ] ) \
+  && ok "rotation config written whether or not logrotate exists" || bad "logrotate without binary"
+touch "${TMP}/a-file"
+( LOGROTATE_FILE="${TMP}/a-file/sui-vpn"; write_logrotate ) \
+  && ok "an unwritable logrotate place never fails an install" || bad "logrotate failure is fatal"
+
+# Rotated-away logs: mode-600 caches stand in, a requested new tunnel
+# never falls back to the dead URL, and a wrong-shaped cache is ignored.
+ROT="${TMP}/rotated"; mkdir -p "${ROT}"
+: > "${ROT}/tunnel.log"; : > "${ROT}/panel-tunnel.log"
+printf '%s' '{"vpn":{"url":"https://cached-vpn.trycloudflare.com"},"panel":{"url":""}}' > "${ROT}/watchdog-state.json"
+printf '%s' '{"vpn_host":"synced-vpn.trycloudflare.com","panel_host":"synced-panel.trycloudflare.com"}' > "${ROT}/sync-state.json"
+[ "$(_url_from_log "${ROT}/tunnel.log")" = "https://cached-vpn.trycloudflare.com" ] \
+  && ok "truncated VPN log uses the watchdog cache first" || bad "watchdog cache fallback"
+[ "$(_url_from_log "${ROT}/panel-tunnel.log")" = "https://synced-panel.trycloudflare.com" ] \
+  && ok "truncated panel log falls back to the sync cache" || bad "sync cache fallback"
+printf 'Requesting new quick Tunnel\n' > "${ROT}/tunnel.log"
+[ -z "$(_url_from_log "${ROT}/tunnel.log")" ] \
+  && ok "a requested new tunnel never reuses the dead cached URL" || bad "awaiting fell back"
+printf 'Requesting new quick Tunnel\nhttps://fresh-vpn.trycloudflare.com\n' >> "${ROT}/tunnel.log"
+[ "$(_url_from_log "${ROT}/tunnel.log")" = "https://fresh-vpn.trycloudflare.com" ] \
+  && ok "a fresh log URL wins over every cache" || bad "fresh URL"
+: > "${ROT}/tunnel.log"
+printf '%s' '{"vpn":{"url":"https://evil.example.invalid"}}' > "${ROT}/watchdog-state.json"
+printf '%s' '{"vpn_host":"x.trycloudflare.com/evil"}' > "${ROT}/sync-state.json"
+[ -z "$(_url_from_log "${ROT}/tunnel.log")" ] \
+  && ok "a wrong-shaped cache is never trusted" || bad "bad cache trusted"
+rm -f "${ROT}/tunnel.log"
+[ -z "$(_url_from_log "${ROT}/tunnel.log")" ] && ok "a missing log is no evidence, not an error" || bad "missing log"
+# Divergence: newer sync B beats dead watchdog A; a cache from before
+# the unit started is rejected; waits accept log evidence only.
+: > "${ROT}/tunnel.log"
+now_s=$(date +%s)
+mkdir -p "${TMP}/binstub"
+printf '#!/bin/sh\necho "${UNIT_START:-0}"\n' > "${TMP}/binstub/systemctl"
+chmod +x "${TMP}/binstub/systemctl"
+printf '{"vpn":{"url":"https://dead-a.trycloudflare.com","url_at":%s}}' "$((now_s-1000))" > "${ROT}/watchdog-state.json"
+printf '{"vpn_host":"live-b.trycloudflare.com","vpn_host_at":%s}' "$((now_s-10))" > "${ROT}/sync-state.json"
+[ "$(PATH="${TMP}/binstub:${PATH}" UNIT_START=$((now_s-500)) _url_from_log "${ROT}/tunnel.log")" = "https://live-b.trycloudflare.com" ] \
+  && ok "newer sync cache wins over dead watchdog cache" || bad "cache divergence"
+printf '{"vpn_host":"live-b.trycloudflare.com","vpn_host_at":%s}' "$((now_s-1000))" > "${ROT}/sync-state.json"
+[ -z "$(PATH="${TMP}/binstub:${PATH}" UNIT_START=$((now_s-10)) _url_from_log "${ROT}/tunnel.log")" ] \
+  && ok "unit-start guard rejects pre-restart caches" || bad "unit-start guard"
+# Stale cache A != pre-restart B must never satisfy a wait.
+saved_tlog="${TLOG}"; TLOG="${ROT}/tunnel.log"
+if wait_url "https://live-b.trycloudflare.com"; then bad "wait accepted stale cache"; else ok "wait_url is log-only"; fi
+TLOG="${saved_tlog}"
+# Partial upgrade / old restore: no rotation, no caps, units still written.
+if (
+  OLD="${TMP}/old"; mkdir -p "${OLD}/sui-vpn" "${OLD}/logrotate.d"
+  DIR="${OLD}/sui-vpn"; echo old > "${DIR}/sync.py"; echo old > "${DIR}/watchdog.py"
+  LOGROTATE_FILE="${OLD}/logrotate.d/sui-vpn"; touch "${LOGROTATE_FILE}"
+  PANEL_UNIT="${OLD}/p"; TUN_UNIT="${OLD}/t"; PANEL_TUN_UNIT="${OLD}/pt"
+  SYNC_UNIT="${OLD}/s"; TIMER_UNIT="${OLD}/st"; PATH_UNIT="${OLD}/sp"
+  WATCHDOG_UNIT="${OLD}/w"; WATCHDOG_TIMER_UNIT="${OLD}/wt"
+  write_units 2>/dev/null
+  [ ! -e "${LOGROTATE_FILE}" ] && [ -f "${SYNC_UNIT}" ] \
+    && ! grep -q '^MemoryMax=' "${SYNC_UNIT}" "${WATCHDOG_UNIT}"
+); then ok "old scripts gain no logrotate or caps"; else bad "partial upgrade guard"; fi
+
 # ---- server code + self-recognition ----
 UUID1="11111111-1111-4111-8111-111111111111"
 UUID2="22222222-2222-4222-8222-222222222222"
@@ -304,7 +392,7 @@ else
 fi
 
 # ---- menu + global links + destructive confirms ----
-for fn in cmd_menu cmd_help install_global_command remove_global_command cmd_uninstall cmd_change_subdomain sui_version_of sui_version_major latest_sui_version version_gt replace_binary confirm_sui_update tunnel_answers cloudflared_release_info download_cloudflared update_cloudflared_binary check_and_update_binaries update_sui_binary cmd_update_sui print_banner print_banner_compact cmd_version tar_bar_args list_backups backup_kind backup_date cmd_restore cmd_backup; do
+for fn in cmd_menu cmd_help install_global_command remove_global_command cmd_uninstall cmd_change_subdomain sui_version_of sui_version_major latest_sui_version version_gt replace_binary confirm_sui_update tunnel_answers cloudflared_release_info download_cloudflared update_cloudflared_binary check_and_update_binaries update_sui_binary cmd_update_sui print_banner print_banner_compact cmd_version tar_bar_args list_backups backup_kind backup_date cmd_restore cmd_backup cmd_doctor; do
   extract_fn "${fn}" >> "${FN_TMP}"
 done
 FILTERSUI_VERSION="1.0.0"
@@ -343,6 +431,8 @@ PANEL_UNIT="${TMP}/u1"; TUN_UNIT="${TMP}/u2"; PANEL_TUN_UNIT="${TMP}/u3"
 SYNC_UNIT="${TMP}/u4"; TIMER_UNIT="${TMP}/u5"; PATH_UNIT="${TMP}/u6"
 WATCHDOG_UNIT="${TMP}/u8"; WATCHDOG_TIMER_UNIT="${TMP}/u9"
 touch "${WATCHDOG_UNIT}" "${WATCHDOG_TIMER_UNIT}"
+LOGROTATE_FILE="${TMP}/logrotate.d/sui-vpn"
+mkdir -p "${TMP}/logrotate.d"; touch "${LOGROTATE_FILE}" "${TMP}/logrotate.d/neighbour"
 PTLOG="${TMP}/u7"
 out=$(printf 'n\n' | cmd_uninstall 2>&1)
 check "uninstall aborts on N" "${out}" "aborted"
@@ -351,6 +441,15 @@ out=$(printf 'y\n' | cmd_uninstall 2>&1)
 [ ! -d "${UN_DIR}" ] && ok "uninstall on y removes the dir" || bad "uninstall on y kept the dir"
 [ ! -e "${WATCHDOG_UNIT}" ] && [ ! -e "${WATCHDOG_TIMER_UNIT}" ] \
   && ok "uninstall removes watchdog units" || bad "uninstall left watchdog units"
+[ ! -e "${LOGROTATE_FILE}" ] && [ -e "${TMP}/logrotate.d/neighbour" ] \
+  && ok "uninstall removes only our logrotate config" || bad "uninstall logrotate"
+
+# doctor: manual and read-only; the exit code is doctor.py's own.
+DIR="${TMP}/doctor-home"; BUNDLE_DIR="${TMP}/doctor-bundle"; mkdir -p "${DIR}" "${BUNDLE_DIR}"
+printf 'import os, sys\nprint(os.environ["SUI_DOCTOR_INSTALL_DIR"])\nsys.exit(2)\n' > "${DIR}/doctor.py"
+out=$(cmd_doctor); code=$?
+[ "${code}" = "2" ] && [ "${out}" = "${DIR}" ] \
+  && ok "doctor runs doctor.py on the install dir and keeps its exit code" || bad "cmd_doctor (${code} ${out})"
 
 # change-subdomain asks first (account-wide, changes every address).
 load_state() { :; }
@@ -382,6 +481,7 @@ cmd_backup() { echo "CALLED:backup"; }
 cmd_restore() { echo "CALLED:restore:${1:-}"; }
 cmd_uninstall() { echo "CALLED:uninstall"; }
 cmd_version() { echo "CALLED:version"; }
+cmd_doctor() { echo "CALLED:doctor"; return 2; }
 STATE="${TMP}/no-such-state.env"
 out=$(printf '3\n0\n' | cmd_menu 2>&1); code=$?
 check "menu runs status by number" "${out}" "CALLED:status"
@@ -398,6 +498,10 @@ out=$(printf 'q\n' | cmd_menu 2>&1)
 check "menu labels are English" "${out}" "Full install (panel + tunnels + worker + sync)"
 check "menu lists version" "${out}" "Show versions (filtersui, s-ui, cloudflared)"
 check_not "menu has no Persian labels" "${out}" "نصب کامل"
+out=$(printf '18\n0\n' | cmd_menu 2>&1); code=$?
+check "menu runs doctor by number" "${out}" "CALLED:doctor"
+[ "${code}" = "0" ] && ok "a doctor warning does not end the menu" || bad "menu after doctor (${code})"
+check "menu range is 0-18" "$(printf '99\n0\n' | cmd_menu 2>&1)" "pick a number 0-18"
 out=$(cmd_menu </dev/null 2>&1); code=$?
 [ "${code}" = "0" ] && ok "menu exits at once on EOF" || bad "menu on EOF (got ${code})"
 
@@ -418,6 +522,7 @@ dispatch_calls() {
     cmd_restore() { echo "restore:$*"; }
     cmd_uninstall() { echo "uninstall"; }
     cmd_version() { echo "version"; }
+    cmd_doctor() { echo "doctor"; }
     cmd_help() { echo "help"; }
     set -- "$@"
     eval "$(sed -n '/^case "\${1:-menu}" in$/,$p' "${REPO}/install.sh")"
@@ -430,6 +535,7 @@ dispatch_calls() {
 [ "$(dispatch_calls 12)" = "uninstall" ] && ok "dispatch: 12 runs uninstall" || bad "dispatch: 12"
 [ "$(dispatch_calls 13)" = "version" ] && ok "dispatch: 13 runs version" || bad "dispatch: 13"
 [ "$(dispatch_calls version)" = "version" ] && ok "dispatch: version by name" || bad "dispatch: version by name"
+[ "$(dispatch_calls 18)" = "doctor" ] && [ "$(dispatch_calls doctor)" = "doctor" ] && ok "dispatch: 18 and doctor" || bad "dispatch: doctor"
 out=$(dispatch_calls bogus 2>&1); code=$?
 [ "${code}" = "1" ] && [ "${out}" = "help" ] && ok "dispatch: unknown arg prints help (stderr) and exits 1" || bad "dispatch: bogus (code ${code}, out ${out})"
 
@@ -926,7 +1032,7 @@ check "panel-on shows the new URL" "${out}" "https://new-example.trycloudflare.c
 # deploy-worker ships current scripts first; same-dir ship is fine.
 DIR="${TMP}/ship-home"; BUNDLE_DIR="${TMP}/ship-bundle"
 mkdir -p "${DIR}" "${BUNDLE_DIR}"
-for f in sync.py sui_setup.py watchdog.py alerts.py tar-progress.sh; do
+for f in sync.py sui_setup.py watchdog.py alerts.py doctor.py tar-progress.sh; do
   echo x > "${BUNDLE_DIR}/${f}"; echo old > "${DIR}/${f}"
 done
 echo "new-worker" > "${BUNDLE_DIR}/worker.js"; echo "old-worker" > "${DIR}/worker.js"
