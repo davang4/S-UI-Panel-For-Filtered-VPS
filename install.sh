@@ -33,7 +33,7 @@ CFD_VERSION_REQ="${CFD_VERSION:-}"
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.6.0"
+FILTERSUI_VERSION="1.6.1"
 # filtersui-upgrade-contract: v1
 # Self-update source is fixed in code, never operator input. This repo
 # has no dependable tags/releases yet, so main is the practical published
@@ -1446,7 +1446,7 @@ sync_or_defer() {
     return 0
   fi
   [ -f "${DIR}/sync.py" ] || return 0
-  python3 "${DIR}/sync.py" || echo "sync failed; the sync timer will retry"
+  python3 "${DIR}/sync.py" || { echo "sync failed; the sync timer will retry"; return 1; }
 }
 
 ensure_reconciled_tunnels() {
@@ -2633,6 +2633,11 @@ run_checks() {
     code=$(http_code "${u}/" 8)
     if vpn_healthy_code "${code}"; then
       echo "PASS VPN inbound via tunnel (HTTP ${code}; 404 is healthy)"
+    elif [ "${code}" = "000" ]; then
+      # run_checks is also plain status, so it never waits out the
+      # propagation deadline tunnel_answers owns; it reports the
+      # instant honestly and names the known transient.
+      echo "FAIL VPN inbound via tunnel (HTTP 000; a just-created quick-tunnel hostname can still be propagating — recheck status in a few minutes)"
     else
       echo "FAIL VPN inbound via tunnel (HTTP ${code})"
     fi
@@ -2642,7 +2647,9 @@ run_checks() {
     echo "SKIP panel via tunnel (panel-off)"
   elif [ -n "${u}" ]; then
     code=$(http_code "${u}${PANEL_BASE_PATH}login" 8)
-    if [ "${code}" = "200" ]; then echo "PASS panel login page via tunnel (HTTP 200)"; else echo "FAIL panel via tunnel (HTTP ${code})"; fi
+    if [ "${code}" = "200" ]; then echo "PASS panel login page via tunnel (HTTP 200)"
+    elif [ "${code}" = "000" ]; then echo "FAIL panel via tunnel (HTTP 000; a just-created quick-tunnel hostname can still be propagating — recheck status in a few minutes)"
+    else echo "FAIL panel via tunnel (HTTP ${code})"; fi
   fi
   # Last sync run: when it ran, and whether it failed.
   local lr_le lr le now age
@@ -2959,16 +2966,95 @@ confirm_sui_update() {
 tunnel_answers() {
   # tunnel_answers URL KIND — the restarted tunnel must answer like its
   # origin, not merely print a hostname: the VPN inbound root proves
-  # itself with 400/404/405, the hidden panel root with 404. Bounded
-  # retries, because a new quick-tunnel hostname can precede its edge.
-  local i code
-  for i in $(seq 1 15); do
-    code=$(http_code "${1}/" 8)
-    if [ "$2" = "vpn" ]; then vpn_healthy_code "${code}" && return 0
-    elif [ "${code}" = "404" ]; then return 0; fi
-    sleep 2
+  # itself with 400/404/405, the panel secret-path login with 200.
+  #
+  # A live 1.6.0 test showed why this is a wall-clock deadline, not an
+  # attempt count: a fresh quick-tunnel hostname was registered but its
+  # public DNS/edge answered 000 for minutes, and 15 fast-failing probes
+  # with 2s sleeps gave up in about half a minute and rolled a healthy
+  # binary back. A manual maintenance command may wait five minutes;
+  # no timer calls this. Each probe is at most 8s (curl's whole-transfer
+  # cap, DNS included), a 5s sleep follows a failed probe, and the
+  # last probe is clipped to the deadline, so the wait is about 300s.
+  # A "registered tunnel connection" log line deliberately has no
+  # accepting role here: it proves cloudflared reached the edge, not
+  # that the public hostname resolves or that the origin answers, so it
+  # neither passes the update nor shortens the wait. Only the public
+  # origin-shaped answer does. The numbers are fixed in code,
+  # not environment seams an operator value can break or stretch.
+  local timeout=300 interval=5 probe=8
+  local deadline now remaining this_probe code announced=0
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    now=$(date +%s); remaining=$((deadline - now))
+    [ "${remaining}" -gt 0 ] || return 1
+    this_probe="${probe}"
+    [ "${this_probe}" -le "${remaining}" ] || this_probe="${remaining}"
+    # Panel: the secret-path login with 200, like the watchdog, not the
+    # hidden root 404 any responder could give. The URL reaches curl on
+    # stdin, never argv. VPN: 400/404/405 is origin-compatible, not a
+    # fingerprint proof, and the docs say so.
+    if [ "$2" = "vpn" ]; then
+      code=$(http_code "${1}/" "${this_probe}")
+      vpn_healthy_code "${code}" && return 0
+    else
+      code=$(http_code "${1}${PANEL_BASE_PATH:-/}login" "${this_probe}")
+      [ "${code}" = "200" ] && return 0
+    fi
+    now=$(date +%s); remaining=$((deadline - now))
+    [ "${remaining}" -gt 0 ] || return 1
+    if [ "${announced}" = "0" ]; then
+      echo "new quick-tunnel hostname not answering publicly yet; waiting up to ${timeout}s for DNS/edge propagation..."
+      announced=1
+    fi
+    if [ "${remaining}" -gt "${interval}" ]; then sleep "${interval}"
+    elif [ "${remaining}" -gt 1 ]; then sleep $((remaining - 1))
+    else return 1; fi
   done
+}
+
+CFD_WATCHDOG_PAUSED=0
+_pause_watchdog_for_update() {
+  # The watchdog ticks every two minutes and restarts a tunnel after
+  # three public failures, so left running it can restart the tunnel
+  # inside our five-minute propagation wait and leave us probing a dead
+  # hostname until rollback. Stop only its timer and drain a running
+  # oneshot; sync stays up, because syncing the new hostname is right.
+  # A self-update already paused every timer, so it does nothing here.
+  CFD_WATCHDOG_PAUSED=0
+  [ "${UPGRADE_APPLY:-0}" = "1" ] && return 0
+  systemctl is-active --quiet sui-watchdog.timer 2>/dev/null || return 0
+  systemctl stop sui-watchdog.timer >/dev/null 2>&1 || return 1
+  CFD_WATCHDOG_PAUSED=1
+  local i
+  for i in $(seq 1 270); do
+    _unit_busy sui-watchdog.service || return 0
+    sleep 1
+  done
+  echo "ERROR: the watchdog oneshot did not finish within 270s; cloudflared update not started." >&2
+  _resume_watchdog_for_update || true
   return 1
+}
+
+_resume_watchdog_for_update() {
+  [ "${CFD_WATCHDOG_PAUSED:-0}" = "1" ] || return 0
+  if systemctl start sui-watchdog.timer >/dev/null 2>&1 \
+     && systemctl is-active --quiet sui-watchdog.timer 2>/dev/null; then
+    CFD_WATCHDOG_PAUSED=0
+    return 0
+  fi
+  echo "ERROR: sui-watchdog.timer did not resume" >&2
+  return 1
+}
+
+_cloudflared_update_interrupted() {
+  # An interrupt in the long propagation wait must not leave the
+  # watchdog stopped. The binary and tunnels are left as they are for
+  # the watchdog and the next manual run to judge; nothing is claimed.
+  trap - INT TERM HUP
+  _resume_watchdog_for_update || true
+  echo "cloudflared update interrupted; watchdog resumed, no success claimed" >&2
+  exit "$1"
 }
 
 update_cloudflared_binary() {
@@ -2981,6 +3067,7 @@ update_cloudflared_binary() {
   [ -x "${BIN}/cloudflared" ] || return 0
   local old_ver info target sha backup
   local vpn_was=0 panel_was=0 old_vpn="" old_panel="" healthy=1
+  local vpn_touched=0 panel_touched=0
   old_ver=$(sui_version_of "$("${BIN}/cloudflared" --version 2>/dev/null | head -1)")
   info=$(cloudflared_release_info "${CFD_VERSION_REQ:-}") || info=""
   if [ -z "${info}" ]; then
@@ -3001,18 +3088,28 @@ update_cloudflared_binary() {
   backup="${BIN}/cloudflared.bak-$(date +%Y%m%d-%H%M%S)-$$"
   cp "${BIN}/cloudflared" "${backup}" \
     || { rm -f "${BIN}/cloudflared.new"; echo "could not back up cloudflared; update skipped" >&2; return 1; }
+  _pause_watchdog_for_update || { rm -f "${BIN}/cloudflared.new"; return 1; }
+  if [ "${UPGRADE_APPLY:-0}" != "1" ]; then
+    trap '_cloudflared_update_interrupted 130' INT
+    trap '_cloudflared_update_interrupted 143' TERM HUP
+  fi
   systemctl is-active --quiet sui-tunnel && vpn_was=1
   systemctl is-active --quiet sui-panel-tunnel && panel_was=1
   old_vpn=$(tunnel_url || true); old_panel=$(panel_tunnel_url || true)
   mv "${BIN}/cloudflared.new" "${BIN}/cloudflared"
   echo "cloudflared ${old_ver:-unknown} -> ${target} (backup: ${backup})"
   if [ "${vpn_was}" = "1" ]; then
+    # Marked before the restart is attempted: a failed restart still
+    # leaves this tunnel ours to restore, while a tunnel never reached
+    # below must keep its process and hostname through the rollback.
+    vpn_touched=1
     systemctl restart sui-tunnel >/dev/null 2>&1 || healthy=0
     if [ "${healthy}" = "1" ]; then
       { wait_url "${old_vpn}" && tunnel_answers "$(_url_from_log "${TLOG}" log-only)" vpn; } || healthy=0
     fi
   fi
   if [ "${healthy}" = "1" ] && [ "${panel_was}" = "1" ]; then
+    panel_touched=1
     systemctl restart sui-panel-tunnel >/dev/null 2>&1 || healthy=0
     if [ "${healthy}" = "1" ]; then
       { wait_panel_url "${old_panel}" && tunnel_answers "$(_url_from_log "${PTLOG}" log-only)" panel; } || healthy=0
@@ -3021,23 +3118,44 @@ update_cloudflared_binary() {
   if [ "${healthy}" != "1" ]; then
     echo "ERROR: a tunnel did not come up healthy on cloudflared ${target}; rolling back" >&2
     replace_binary "${backup}" "${BIN}/cloudflared" || echo "ERROR: cloudflared rollback could not restore ${backup}" >&2
-    old_vpn=$(tunnel_url || true); old_panel=$(panel_tunnel_url || true)
-    if [ "${vpn_was}" = "1" ]; then
+    # Only tunnels this attempt actually restarted are restarted again.
+    # The live 1.6.0 test restarted an untouched panel tunnel here too,
+    # rotating a healthy hostname for nothing. A restarted tunnel gets
+    # the same bounded public-propagation wait as the update did, so the
+    # final checks judge a settled tunnel; still not answering is a
+    # loud warning, never a claimed success, and the watchdog owns it.
+    if [ "${vpn_touched}" = "1" ]; then
+      old_vpn=$(tunnel_url || true)
       systemctl restart sui-tunnel >/dev/null 2>&1 || true
-      wait_url "${old_vpn}" || echo "warning: VPN tunnel URL not ready yet after rollback"
+      { wait_url "${old_vpn}" && tunnel_answers "$(_url_from_log "${TLOG}" log-only)" vpn; } \
+        || echo "warning: VPN tunnel not answering publicly yet after rollback; the watchdog will keep checking"
     fi
-    if [ "${panel_was}" = "1" ]; then
+    if [ "${panel_touched}" = "1" ]; then
+      old_panel=$(panel_tunnel_url || true)
       systemctl restart sui-panel-tunnel >/dev/null 2>&1 || true
-      wait_panel_url "${old_panel}" || echo "warning: panel tunnel URL not ready yet after rollback"
+      { wait_panel_url "${old_panel}" && tunnel_answers "$(_url_from_log "${PTLOG}" log-only)" panel; } \
+        || echo "warning: panel tunnel not answering publicly yet after rollback; the watchdog will keep checking"
     fi
-    sync_or_defer
+    sync_or_defer || true
+    [ "${UPGRADE_APPLY:-0}" = "1" ] || trap - INT TERM HUP
+    _resume_watchdog_for_update || true
     return 1
   fi
+  local rc=0
   if [ "${vpn_was}" = "1" ] || [ "${panel_was}" = "1" ]; then
-    sync_or_defer
-    echo "tunnels restarted on the new cloudflared and synced; clients pick the new tunnel hostname up on their next subscription update."
+    if sync_or_defer; then
+      if [ "${UPGRADE_APPLY:-0}" = "1" ]; then
+        echo "tunnels restarted on the new cloudflared; the controlled self-update sync follows."
+      else
+        echo "tunnels restarted on the new cloudflared and synced; clients pick the new tunnel hostname up on their next subscription update."
+      fi
+    else
+      echo "warning: tunnels are healthy on the new cloudflared, but the sync failed; the sync timer will retry"
+    fi
   fi
-  return 0
+  [ "${UPGRADE_APPLY:-0}" = "1" ] || trap - INT TERM HUP
+  _resume_watchdog_for_update || rc=1
+  return "${rc}"
 }
 
 check_and_update_binaries() {
@@ -3062,7 +3180,7 @@ check_and_update_binaries() {
       || echo "warning: s-ui update skipped or rolled back; the working install is unchanged"
   fi
   update_cloudflared_binary \
-    || echo "warning: cloudflared update skipped or rolled back; the working install is unchanged"
+    || echo "warning: cloudflared update skipped or rolled back; see the tunnel warnings above"
   return 0
 }
 

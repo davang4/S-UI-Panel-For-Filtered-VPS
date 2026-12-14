@@ -12,6 +12,9 @@ ok() { PASS=$((PASS+1)); echo "ok: $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
 assert() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 SHA="0123456789abcdef0123456789abcdef01234567"
+# Derived, never hard-coded: a version bump must not break this suite.
+CURRENT_VERSION=$(sed -n 's/^FILTERSUI_VERSION="\([^"]*\)"$/\1/p' "${REPO}/install.sh")
+NUMERIC_EQUAL=$(python3 -c 'import sys; a,b,c=sys.argv[1].split("."); print(f"{a}.0{b}.{c}")' "${CURRENT_VERSION}")
 STUB="${TMP}/stub"; mkdir -p "${STUB}"
 
 cat > "${STUB}/id" <<'EOF'
@@ -309,30 +312,30 @@ no_secrets "${out}" && ok "no secrets or addresses in update output" || bad "sec
 # Check only.
 setup check; make_bundle 1.7.0
 out=$(run_update "" --check); code=$?
-assert "check reports update with exit 2" '[ "${code}" = 2 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "check reports update with exit 2" '[ "${code}" = 2 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 assert "check changes no units or backups" '[ ! -e "${DIR}/backups" ] && grep -q old-panel-unit "${CASE}/systemd/sui-panel.service"'
 
 # Equal unversioned commit and downgrade are refused as no-ops.
-setup equal; make_bundle 1.6.0; out=$(run_update $'y\n'); code=$?
-assert "equal version commit not installed" '[ "${code}" = 0 ] && [ "$(version_of)" = "1.6.0" ] && [ ! -e "${DIR}/backups" ]'
+setup equal; make_bundle "${CURRENT_VERSION}"; out=$(run_update $'y\n'); code=$?
+assert "equal version commit not installed" '[ "${code}" = 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ] && [ ! -e "${DIR}/backups" ]'
 setup older; make_bundle 1.5.9; out=$(run_update $'y\n'); code=$?
-assert "automatic downgrade refused" '[ "${code}" = 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "automatic downgrade refused" '[ "${code}" = 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 case "${out}" in *downgrade*) ok "downgrade explained" ;; *) bad "downgrade message" ;; esac
 
 # Declining changes nothing.
 setup decline; make_bundle 1.7.0; out=$(run_update $'n\n'); code=$?
-assert "declined update changes nothing" '[ "${code}" = 0 ] && [ "$(version_of)" = "1.6.0" ] && [ ! -e "${DIR}/backups" ]'
+assert "declined update changes nothing" '[ "${code}" = 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ] && [ ! -e "${DIR}/backups" ]'
 
 # Network/rate-limit, bad SHA, corrupt and dangerous archives, syntax, contract.
 setup rate; make_bundle 1.7.0; API_CODE=403; export API_CODE
 out=$(run_update $'y\n'); code=$?
-assert "GitHub rate limit fails closed" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "GitHub rate limit fails closed" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup badsha; make_bundle 1.7.0; API_SHA="not-a-sha"; export API_SHA
 out=$(run_update $'y\n'); code=$?
-assert "bad commit SHA refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "bad commit SHA refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup corrupt; make_bundle 1.7.0; printf 'not gzip' > "${BUNDLE_TAR}"
 out=$(run_update $'y\n'); code=$?
-assert "corrupt tar refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "corrupt tar refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup dangerous; make_bundle 1.7.0
 python3 - "${BUNDLE_TAR}" "${SHA}" <<'PYEOF'
 import io, sys, tarfile
@@ -344,17 +347,17 @@ with tarfile.open(sys.argv[1], "w:gz") as tar:
     tar.addfile(info, io.BytesIO(data))
 PYEOF
 out=$(run_update $'y\n'); code=$?
-assert "symlink and traversal tar refused" '[ "${code}" != 0 ] && [ ! -e "${CASE}/escape.py" ] && [ "$(version_of)" = "1.6.0" ]'
+assert "symlink and traversal tar refused" '[ "${code}" != 0 ] && [ ! -e "${CASE}/escape.py" ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup syntax; make_bundle 1.7.0 bad-syntax; out=$(run_update $'y\n'); code=$?
-assert "bad syntax refused before confirmation" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "bad syntax refused before confirmation" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup contract; make_bundle 1.7.0 no-contract; out=$(run_update $'y\n'); code=$?
-assert "bundle without v1 contract refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "bundle without v1 contract refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 
 # Health failure rolls code, units and a newly added runtime file back.
 setup rollback; make_bundle 1.7.0 extra; PANEL_CODE=500; export PANEL_CODE
 out=$(run_update $'y\n'); code=$?
 assert "health failure is not success" '[ "${code}" != 0 ]'
-assert "rollback restores old code and unit" '[ "$(version_of)" = "1.6.0" ] && grep -q old-panel-unit "${CASE}/systemd/sui-panel.service"'
+assert "rollback restores old code and unit" '[ "$(version_of)" = "${CURRENT_VERSION}" ] && grep -q old-panel-unit "${CASE}/systemd/sui-panel.service"'
 assert "rollback removes newly added runtime file" '[ ! -e "${DIR}/extra_runtime.py" ]'
 assert "rollback resumes timers" 'grep -q "start sui-watchdog.timer" "${CALLS}"'
 no_secrets "${out}" && ok "rollback output has no secrets" || bad "rollback secret: ${out}"
@@ -375,15 +378,15 @@ argv_clean && ok "no secret or identity in curl/python argv" || bad "argv leak"
 # Only the installed script, exact arguments, no binary pins, numeric equal.
 setup clone; make_bundle 1.7.0; mkdir -p "${CASE}/clone"; cp "${DIR}/install.sh" "${CASE}/clone/install.sh"
 out=$(run_cmd $'y\n' "${CASE}/clone/install.sh" update-filtersui); code=$?
-assert "a stray clone is refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "a stray clone is refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 setup emptyarg; make_bundle 1.7.0; out=$(run_update "" ""); code=$?
 assert "empty argument is usage" '[ "${code}" != 0 ]'
 case "${out}" in *usage*) ok "usage explained" ;; *) bad "usage message" ;; esac
 setup pin; make_bundle 1.7.0; export SUI_VERSION=1.0.0
 out=$(run_update $'y\n'); code=$?; unset SUI_VERSION
-assert "binary pin refused in self-update" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
-setup numericequal; make_bundle 1.06.0; out=$(run_update $'y\n'); code=$?
-assert "1.06.0 is numerically 1.6.0" '[ "${code}" = 0 ] && [ ! -e "${DIR}/backups" ]'
+assert "binary pin refused in self-update" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
+setup numericequal; make_bundle "${NUMERIC_EQUAL}"; out=$(run_update $'y\n'); code=$?
+assert "zero-padded version is numerically equal" '[ "${code}" = 0 ] && [ ! -e "${DIR}/backups" ]'
 
 # Archive and manifest refusals: device, duplicate, wrong top, gzip bomb,
 # reserved state file, bad JSON, undeclared-shaped external path, a
@@ -411,12 +414,12 @@ with tarfile.open(path, "w:gz") as tar:
         tar.addfile(info, io.BytesIO(b"x"))
 PYEOF
   out=$(run_update $'y\n'); code=$?
-  assert "tar ${kind} refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+  assert "tar ${kind} refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 done
 for kind in reserved bad-json bad-external comment-contract import-fail; do
   setup "bundle-${kind}"; make_bundle 1.7.0 "${kind}"
   out=$(run_update $'y\n'); code=$?
-  assert "bundle ${kind} refused or rolled back" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+  assert "bundle ${kind} refused or rolled back" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 done
 
 # Stored-identity Worker deploy: one upload, existing cron, no KV create,
@@ -443,7 +446,7 @@ no_secrets "${out}" && ok "Worker deploy output redacted" || bad "worker output:
 # and a Cloudflare error echoing the identity is redacted.
 setup workerfail; add_identity; WORKER_UPLOAD_FAIL=1; export WORKER_UPLOAD_FAIL
 make_bundle 1.7.0 worker; out=$(run_update $'y\n'); code=$?
-assert "Worker upload failure rolls back" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "Worker upload failure rolls back" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 assert "undeployed Worker is not rolled back" '[ "$(wc -l < "${CASE}/uploads")" = "1" ]'
 no_secrets "${out}" && ok "Cloudflare error redacted" || bad "error leak: ${out}"
 
@@ -451,7 +454,7 @@ no_secrets "${out}" && ok "Cloudflare error redacted" || bad "error leak: ${out}
 setup workerhealth; add_identity; stub_sync "${DIR}" old
 WORKER_HEALTH_CODE=500; export WORKER_HEALTH_CODE; make_bundle 1.7.0 worker
 out=$(run_update $'y\n'); code=$?
-assert "unhealthy deployed Worker rolls back" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "unhealthy deployed Worker rolls back" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 assert "previous Worker redeployed" \
   '[ "$(wc -l < "${CASE}/uploads")" = "2" ] && ! grep -q "changed example worker" "${CASE}/uploaded-worker.js"'
 assert "KV re-synced by restored code" '[ "$(cat "${DIR}/synced-by")" = "$(printf "new\nold")" ]'
@@ -459,7 +462,7 @@ assert "KV re-synced by restored code" '[ "$(cat "${DIR}/synced-by")" = "$(print
 # An env override that disagrees with the stored identity is refused.
 setup override; add_identity; make_bundle 1.7.0 worker; export WORKER_NAME=example-other
 out=$(run_update $'y\n'); code=$?; unset WORKER_NAME
-assert "incompatible identity override refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ] && [ ! -s "${CASE}/uploads" ]'
+assert "incompatible identity override refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ] && [ ! -s "${CASE}/uploads" ]'
 
 # Declared future unit: installed by new code, stopped/disabled/removed
 # by old-code rollback. Masked panel tunnel stays a masked symlink.
@@ -496,7 +499,7 @@ assert "dropped runtime file restored on rollback" '[ "${code}" != 0 ] && grep -
 setup dirpath; mkdir -p "${DIR}/old_runtime.py"
 printf 'old_runtime.py\n' >> "${DIR}/filtersui-runtime-files.txt"; make_bundle 1.7.0
 out=$(run_update $'y\n'); code=$?
-assert "directory at a declared path refused before apply" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "directory at a declared path refused before apply" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 
 # Journal: a killed parent is recovered by the next run, which stops
 # clearly; a TERM recovers in the trap; a failed resume keeps the journal.
@@ -505,11 +508,11 @@ assert "killed update leaves a secret-free journal" \
   '[ "${code}" != 0 ] && [ -f "${DIR}/.self-update-journal.json" ] && ! grep -qE "example-secret|example-token" "${DIR}/.self-update-journal.json"'
 out=$(run_update $'y\n'); code=$?
 assert "next run rolls the interrupted update back and stops" \
-  '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ] && [ ! -e "${DIR}/.self-update-journal.json" ]'
+  '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ] && [ ! -e "${DIR}/.self-update-journal.json" ]'
 case "${out}" in *"Run update-filtersui again"*) ok "recovery says to run again" ;; *) bad "recovery message: ${out}" ;; esac
 setup signal; make_bundle 1.7.0 signal; out=$(run_update $'y\n'); code=$?
 assert "TERM trap rolls back and resumes" \
-  '[ "${code}" = 130 ] && [ "$(version_of)" = "1.6.0" ] && [ ! -e "${DIR}/.self-update-journal.json" ] && grep -q "start sui-watchdog.timer" "${CALLS}"'
+  '[ "${code}" = 130 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ] && [ ! -e "${DIR}/.self-update-journal.json" ] && grep -q "start sui-watchdog.timer" "${CALLS}"'
 setup resumefail; make_bundle 1.7.0; RESUME_FAIL=1; export RESUME_FAIL
 out=$(run_update $'y\n'); code=$?
 assert "failed timer resume is not success and keeps journal" \
@@ -522,7 +525,7 @@ assert "applied journal only resumes timers" \
 setup lock; make_bundle 1.7.0
 exec 8>"${HOME_DIR}/.sui-vpn-maintenance.lock"; flock -n 8
 out=$(run_update $'y\n'); code=$?
-assert "update refused while maintenance lock held" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "update refused while maintenance lock held" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 out=$(run_update "" --check); code=$?
 assert "check refused while an update could be running" '[ "${code}" != 0 ] && [ "${code}" != 2 ]'
 out=$(run_cmd "" "${DIR}/install.sh" panel-off); code=$?
@@ -569,7 +572,7 @@ case "${out}" in *"restarting the menu"*"v1.7.0"*) ok "new menu banner shown" ;;
 setup applydirect; make_bundle 1.7.0
 mkdir -p "${CASE}/bundle"; tar xzf "${BUNDLE_TAR}" -C "${CASE}/bundle" --strip-components=1
 out=$(FILTERSUI_UPGRADE_TOKEN=example run_cmd "" "${CASE}/bundle/install.sh" __upgrade-apply-v1); code=$?
-assert "apply without journal/token refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "1.6.0" ]'
+assert "apply without journal/token refused" '[ "${code}" != 0 ] && [ "$(version_of)" = "${CURRENT_VERSION}" ]'
 
 # Fixed source and no periodic self-update in any unit/timer code.
 grep -Fq 'SELF_UPDATE_REPO="davang4/S-UI-Panel-For-Filtered-VPS"' "${REPO}/install.sh" \

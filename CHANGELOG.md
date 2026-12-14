@@ -5,6 +5,21 @@ Dates are in Asia/Tehran time.
 
 ## 2026-12-14
 
+- **Quick-tunnel propagation wait (filtersui 1.6.1).** A live 1.6.0 test
+  showed a fresh quick-tunnel hostname registered but answering 000 for
+  minutes while public DNS and the edge propagated; 15 fast-failing
+  probes gave up in about half a minute and rolled a healthy cloudflared
+  back, and the rollback restarted a panel tunnel the attempt had never
+  touched. The public health wait is now a 300-second wall-clock deadline
+  (probes at most 8s, 5s apart, the last clipped to the deadline), a
+  registered log line alone never passes, rollback restarts only touched
+  tunnels and gives them the same bounded wait, and instant status checks
+  name a possibly propagating 000 instead of waiting. Manual maintenance
+  only, with the watchdog paused for the attempt; two slow tunnels plus
+  rollback can take roughly twenty bounded minutes, while a fast healthy
+  tunnel waits for none of it. No traffic-path, subscription or config change. Stub-tested;
+  the new version has no live proof yet.
+
 - **Manual filtersui self-update (filtersui 1.6.0).** Menu 19 and
   `update-filtersui [--check]` close a real gap: menu 1 only re-ran the
   installed copy and menu 7 only updated s-ui + cloudflared. Only the

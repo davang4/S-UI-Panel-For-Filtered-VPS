@@ -16,7 +16,7 @@ extract_fn() {
 }
 FN="${TMP}/fns.sh"; : > "${FN}"
 for fn in die http_code acquire_maintenance_lock release_maintenance_lock _upgrade_mark sync_or_defer sui_version_of sui_version_major latest_sui_version version_gt \
-          replace_binary confirm_sui_update tunnel_answers cloudflared_release_info download_cloudflared \
+          replace_binary confirm_sui_update tunnel_answers _unit_show _unit_busy _pause_watchdog_for_update _resume_watchdog_for_update _cloudflared_update_interrupted cloudflared_release_info download_cloudflared \
           update_cloudflared_binary check_and_update_binaries \
           update_sui_binary _url_from_log tunnel_url panel_tunnel_url \
           wait_url wait_panel_url vpn_healthy_code cmd_sync_now; do
@@ -33,7 +33,11 @@ printf 'WORKER_URL=https://example-worker.example.workers.dev\nSUB_SECRET=exampl
 printf 'import pathlib\npathlib.Path(__file__).with_name("synced").write_text("1")\n' > "${DIR}/sync.py"
 printf 'Requesting new quick Tunnel\nhttps://old-vpn.trycloudflare.com\n' > "${TLOG}"
 printf 'Requesting new quick Tunnel\nhttps://old-panel.trycloudflare.com\n' > "${PTLOG}"
-sleep() { :; }
+# Fake wall clock: tunnel_answers is deadline-based, so sleep advances
+# time instead of the test really waiting five minutes.
+FAKE_NOW=1000000; PROPAGATE_AT=0; FAIL_PANEL=0
+sleep() { FAKE_NOW=$((FAKE_NOW + ${1:-0})); }
+date() { if [ "${1:-}" = "+%s" ]; then echo "${FAKE_NOW}"; else command date "$@"; fi; }
 
 curl_stub_url() {
   # The installer sends sensitive URLs as curl stdin config, never argv.
@@ -79,7 +83,13 @@ curl() {
     *api.github.com/repos/alireza0/*)
       [ -n "${SUI_LATEST}" ] && printf '{"tag_name":"v%s"}' "${SUI_LATEST}" || return 1 ;;
     *releases/download/*) printf '%s' "${NEW_BODY}" > "${out}" ;;
-    *trycloudflare.com/*) printf '%s' "${TUNNEL_CODE}" ;;
+    *trycloudflare.com/*)
+      if [ "${FAKE_NOW}" -lt "${PROPAGATE_AT}" ]; then printf '000'
+      elif [ "${FAIL_PANEL}" = "1" ]; then
+        case "${url}" in *panel-*) printf '502' ;; *) printf '404' ;; esac
+      elif [ "${TUNNEL_CODE}" = "404" ]; then
+        case "${url}" in */login) printf '200' ;; *) printf '404' ;; esac
+      else printf '%s' "${TUNNEL_CODE}"; fi ;;
     *) printf '000' ;;
   esac
 }
@@ -117,14 +127,55 @@ grep -q downloaded "${TMP}/calls" && bad "best-effort s-ui downloaded on a faile
   || ok "best-effort s-ui downloads nothing when the check is down"
 API_DOWN=0
 
-# Unhealthy restarted tunnel: old binary back, tunnels restarted, synced.
-TUNNEL_CODE=502; mk_cfd 2026.11.2; : > "${TMP}/calls"; rm -f "${DIR}/synced"
+# The propagation wait itself: a wall-clock 300s deadline, not an
+# attempt count a fast DNS failure can burn through in half a minute.
+TUNNEL_CODE=000; start=${FAKE_NOW}
+tunnel_answers "https://vpn-x.trycloudflare.com" vpn >/dev/null 2>&1 \
+  && bad "silent tunnel accepted" || ok "silent tunnel refused at the deadline"
+[ $((FAKE_NOW - start)) -ge 299 ] && [ $((FAKE_NOW - start)) -le 300 ] && ok "propagation wait is bounded at 300s" \
+  || bad "propagation deadline ($((FAKE_NOW - start))s)"
+TUNNEL_CODE=404; PROPAGATE_AT=$((FAKE_NOW + 180)); start=${FAKE_NOW}
+tunnel_answers "https://vpn-x.trycloudflare.com" vpn >/dev/null 2>&1 \
+  && ok "late-propagating hostname accepted inside the deadline" || bad "late propagation"
+[ $((FAKE_NOW - start)) = "180" ] && ok "wait ends when the tunnel answers, not at the cap" \
+  || bad "late propagation timing ($((FAKE_NOW - start))s)"
+PROPAGATE_AT=0
+
+# Live 1.6.0 regression: the new hostname answers 000 for minutes and
+# then propagates. The healthy new binary must be kept, not rolled back.
+PANEL_UP=1; mk_cfd 2026.11.2; : > "${TMP}/calls"; rm -f "${DIR}/synced"
+PROPAGATE_AT=$((FAKE_NOW + 180))
+update_cloudflared_binary >/dev/null 2>&1 \
+  && ok "slow propagation no longer rolls a healthy cloudflared back" || bad "slow propagation update"
+"${BIN}/cloudflared" --version | grep -q 2026.12.1 && ok "new binary kept after slow propagation" || bad "slow propagation binary"
+grep -q "stop sui-watchdog.timer" "${TMP}/calls" && grep -q "start sui-watchdog.timer" "${TMP}/calls" \
+  && ok "watchdog paused for the wait and resumed" || bad "watchdog pause/resume"
+PROPAGATE_AT=0
+
+# Unhealthy first tunnel: old binary back, only the touched tunnel
+# restarted again, synced. The untouched panel tunnel keeps its process
+# and hostname (the live test rotated it for nothing).
+TUNNEL_CODE=502; PANEL_UP=1; mk_cfd 2026.11.2; : > "${TMP}/calls"; rm -f "${DIR}/synced"
 update_cloudflared_binary >/dev/null 2>&1 && bad "unhealthy tunnel accepted" \
   || ok "unhealthy cloudflared update is not a success"
 "${BIN}/cloudflared" --version | grep -q 2026.11.2 && ok "rollback restores old cloudflared" || bad "rollback binary"
 [ "$(grep -c 'restart sui-tunnel' "${TMP}/calls")" = "2" ] && [ -f "${DIR}/synced" ] \
   && ok "rollback restarts and syncs again" || bad "rollback restart/sync"
+grep -q "restart sui-panel-tunnel" "${TMP}/calls" \
+  && bad "rollback restarted the untouched panel tunnel" \
+  || ok "rollback leaves the untouched tunnel alone"
 TUNNEL_CODE=404
+
+# Second tunnel fails after the first passed: both were touched, so
+# both are restored on the old binary.
+FAIL_PANEL=1; PANEL_UP=1; mk_cfd 2026.11.2; : > "${TMP}/calls"
+update_cloudflared_binary >/dev/null 2>&1 && bad "unhealthy panel tunnel accepted" \
+  || ok "unhealthy second tunnel is not a success"
+[ "$(grep -c 'restart sui-tunnel' "${TMP}/calls")" = "2" ] \
+  && [ "$(grep -c 'restart sui-panel-tunnel' "${TMP}/calls")" = "2" ] \
+  && "${BIN}/cloudflared" --version | grep -q 2026.11.2 \
+  && ok "rollback restores every touched tunnel" || bad "touched rollback"
+FAIL_PANEL=0; PANEL_UP=0
 
 # Installed-newer is never downgraded without an explicit pin.
 mk_cfd 2027.1.1; : > "${TMP}/calls"

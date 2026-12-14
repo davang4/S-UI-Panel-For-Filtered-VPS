@@ -240,7 +240,25 @@ Rules for both binaries:
   tunnels that were running are restarted (a deliberately stopped or
   panel-off tunnel stays down), each restarted tunnel must produce a
   changed hostname and answer like its origin, and any failure puts
-  the old binary back, restarts the same tunnels and syncs again.
+  the old binary back, restarts only the tunnels that attempt actually
+  touched and syncs again. The public answer gets a 300-second
+  wall-clock deadline (probes at most 8s, 5s apart, the last clipped
+  to the deadline), not an attempt count: a live test showed a fresh
+  quick-tunnel hostname answering 000 for minutes while DNS and the
+  edge propagated, which a fast-failing attempt count burned through
+  in about half a minute before rolling a healthy binary back. A
+  "registered tunnel connection" log line never passes the update; it
+  proves cloudflared reached the edge, not that the public hostname
+  resolves or the origin answers. Only manual maintenance waits this
+  long; no timer calls it, and plain status checks stay instant and
+  honest about a 000 that may still be propagating. The panel is probed
+  at its secret-path login (200); the VPN root code is origin-compatible,
+  not a fingerprint proof. The watchdog timer is paused and drained for
+  the attempt so it cannot restart the tunnel inside the wait. Worst
+  case a manual update with two slow tunnels and a rollback can spend
+  roughly twenty minutes in these bounded waits, and in a self-update
+  KV can hold the old hostname until the controlled sync; a healthy
+  fast tunnel waits for none of it.
   `--no-autoupdate` stays in the units: cloudflared must not replace
   itself outside this verified, rollback-capable path.
 - **Cloudflare Worker:** reviewed 2026-12-12. `compatibility_date`
