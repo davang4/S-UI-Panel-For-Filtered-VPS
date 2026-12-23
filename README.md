@@ -121,7 +121,7 @@ type the command name — and the menu comes back after each action
 until you pick 0. A number also works as a direct argument
 (`sudo filtersui 3` runs `status`), and the direct commands work too.
 The menu is in English, and `filtersui` has its own version
-(`FILTERSUI_VERSION`, currently 1.6.1) — `sudo filtersui version`
+(`FILTERSUI_VERSION`, currently 1.6.2) — `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions:
 
 ```bash
@@ -418,8 +418,10 @@ KV step breaks.)
 Any routing rule you set in the panel reaches the clients: the sync
 reads **all three places** s-ui keeps routing — the Subscription JSON
 Extension (`subJsonExt`, the advanced interface / Rules page), the
-subscription JSON template (`subJson`), and the core config's
-route/dns (`config`) — merges them and publishes them to the Worker
+subscription JSON template (`subJson`), and the core config — before
+s-ui 1.7.0 its route/dns in `config`, from 1.7.0 that base config plus
+the `route_rules` / `dns_rules` / `dns_servers` tables — merges them
+and publishes them to the Worker
 as `panel:subjson`. Single-value settings (DNS, `final`,
 `default_domain_resolver`) come from the highest-priority source that
 sets them; `rules` and `rule_set` are combined from all three, so a

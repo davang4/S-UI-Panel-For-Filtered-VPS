@@ -119,6 +119,134 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(routes)
         self.assertIsNone(source)
 
+    def make_1_7_tables(self):
+        """The real s-ui 1.7.0 schema (database/model/routing.go):
+        route_rules/dns_rules(id,name,position,rule) and
+        dns_servers(id,type,tag,options); no enabled column."""
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE route_rules (id INTEGER PRIMARY KEY "
+                    "AUTOINCREMENT, name TEXT, position INTEGER NOT NULL "
+                    "DEFAULT 0, rule BLOB)")
+        con.execute("CREATE TABLE dns_rules (id INTEGER PRIMARY KEY "
+                    "AUTOINCREMENT, name TEXT, position INTEGER NOT NULL "
+                    "DEFAULT 0, rule BLOB)")
+        con.execute("CREATE TABLE dns_servers (id INTEGER PRIMARY KEY "
+                    "AUTOINCREMENT, type TEXT, tag TEXT UNIQUE, "
+                    "options BLOB)")
+        con.commit()
+        con.close()
+
+    def test_sui_1_7_routing_tables(self):
+        self.make_1_7_tables()
+        con = sqlite3.connect(self.db)
+        # Inserted out of order: position, then id, is the rule order.
+        con.executemany(
+            "INSERT INTO route_rules (id,name,position,rule) VALUES (?,?,?,?)",
+            [(10, "second", 1, sqlite3.Binary(json.dumps(
+                {"domain_suffix": ["second.example"],
+                 "outbound": "direct"}).encode())),
+             (11, "first", 0, json.dumps(
+                 {"domain_suffix": ["first.example"],
+                  "outbound": "proxy", "name": "metadata",
+                  "id": 99, "stamp": "x"})),
+             (13, "logical", 3, json.dumps(
+                 {"type": "logical", "mode": "and",
+                  "rules": [{"domain_suffix": ["nested.example"],
+                             "name": "metadata", "stamp": "z"}],
+                  "outbound": "direct"})),
+             (12, "disabled", 2, json.dumps(
+                 {"domain_suffix": ["off.example"], "outbound": "direct",
+                  "enabled": "false"}))])
+        con.executemany(
+            "INSERT INTO dns_rules (id,name,position,rule) VALUES (?,?,?,?)",
+            [(20, "iran", 1, json.dumps(
+                {"domain_suffix": [".ir"], "action": "route",
+                 "server": "local"})),
+             (21, "ads", 0, json.dumps(
+                {"domain_suffix": ["ads.example"], "action": "reject"}))])
+        con.executemany(
+            "INSERT INTO dns_servers (id,type,tag,options) VALUES (?,?,?,?)",
+            [(30, "local", "local", "{}"),
+             (31, "https", "public", sqlite3.Binary(json.dumps(
+                 {"server": "1.1.1.1", "detour": "proxy",
+                  "id": 7, "stamp": "y", "type": "udp",
+                  "tag": "stale"}).encode()))])
+        con.commit()
+        con.close()
+        self.set_settings(
+            subJsonExt={"rules": [{"domain_suffix": ["ext.example"],
+                                   "outbound": "block"}]},
+            config={
+                "dns": {"final": "public", "strategy": "prefer_ipv4",
+                        "servers": [{"tag": "stale"}],
+                        "rules": [{"domain": ["stale.example"]}]},
+                "route": {"final": "direct",
+                          "default_domain_resolver": "local",
+                          "rule_set": [{"tag": "geo", "type": "remote",
+                                        "url": "https://example.com/g.srs"}],
+                          "rules": [{"domain": ["stale.example"]}]}})
+        routes, source = sync.read_panel_routes()
+        self.assertEqual(source, "subJsonExt+config/routing-tables")
+        self.assertEqual(
+            [r.get("domain_suffix", [None])[0] for r in routes["rules"]],
+            ["ext.example", "first.example", "second.example", None])
+        self.assertNotIn("name", routes["rules"][1])
+        self.assertNotIn("id", routes["rules"][1])
+        self.assertNotIn("stamp", routes["rules"][1])
+        self.assertEqual(routes["rules"][3]["rules"],
+                         [{"domain_suffix": ["nested.example"]}])
+        self.assertEqual(routes["default_domain_resolver"], "local")
+        self.assertEqual(routes["rule_set"][0]["tag"], "geo")
+        # Route final stays unsynced, as before 1.7.0: the worker
+        # always keeps the proxy final.
+        self.assertNotIn("final", routes)
+        self.assertEqual(routes["dns"]["final"], "public")
+        self.assertEqual(routes["dns"]["strategy"], "prefer_ipv4")
+        self.assertEqual(
+            [s["tag"] for s in routes["dns"]["servers"]],
+            ["local", "public"])
+        public = routes["dns"]["servers"][1]
+        self.assertEqual(public["type"], "https")
+        self.assertEqual(public["server"], "1.1.1.1")
+        self.assertNotIn("id", public)
+        self.assertNotIn("stamp", public)
+        self.assertEqual(
+            [r["domain_suffix"][0] for r in routes["dns"]["rules"]],
+            ["ads.example", ".ir"])
+
+    def test_sui_1_7_empty_tables_replace_stale_base_lists(self):
+        self.make_1_7_tables()
+        self.set_settings(config={
+            "dns": {"final": "public",
+                    "servers": [{"tag": "stale"}],
+                    "rules": [{"domain": ["stale.example"]}]},
+            "route": {"rules": [{"domain": ["stale.example"]}]}})
+        routes, source = sync.read_panel_routes()
+        self.assertEqual(source, "config/routing-tables")
+        self.assertEqual(routes, {"dns": {"final": "public"}})
+
+    def test_sui_1_7_read_error_is_not_no_routing(self):
+        self.make_1_7_tables()
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO route_rules (name,position,rule) "
+                    "VALUES ('bad',0,'not json')")
+        con.commit()
+        con.close()
+        routes, source, error = sync._read_panel_routes()
+        self.assertIsNone(routes)
+        self.assertIsNone(source)
+        self.assertIn("route_rules", error)
+
+    def test_sui_1_7_partial_tables_are_an_error(self):
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE route_rules (id INTEGER, name TEXT, "
+                    "position INTEGER, rule BLOB)")
+        con.commit()
+        con.close()
+        routes, source, error = sync._read_panel_routes()
+        self.assertIsNone(routes)
+        self.assertIn("partial", error)
+
 
 class BlobDbTests(unittest.TestCase):
     """Live s-ui stores JSON columns as SQLite BLOBs (bytes), not TEXT:
@@ -388,6 +516,37 @@ class RunStateTests(unittest.TestCase):
         code, _ = self.run_main(["--dry-run"])
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(sync.HASHFILE))
+
+    def test_1_7_routing_read_error_keeps_previous_kv(self):
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO settings VALUES ('config', ?)",
+                    (json.dumps({"route": {"rules": [
+                        {"domain_suffix": ["keep.example"],
+                         "outbound": "direct"}]}}),))
+        con.commit()
+        con.close()
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertTrue(any(p.endswith("values/panel:subjson")
+                            for p in self.paths("PUT")))
+        kept = self.state()["subjson"]
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE route_rules (id INTEGER, name TEXT, "
+                    "position INTEGER, rule BLOB)")
+        con.execute("CREATE TABLE dns_rules (id INTEGER, name TEXT, "
+                    "position INTEGER, rule BLOB)")
+        con.execute("CREATE TABLE dns_servers (id INTEGER, type TEXT, "
+                    "tag TEXT, options BLOB)")
+        con.execute("INSERT INTO route_rules VALUES (1,'bad',0,'nope')")
+        con.commit()
+        con.close()
+        self.requests.clear()
+        code, out = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertIn("route_rules", out)
+        self.assertFalse(any(p.endswith("values/panel:subjson")
+                             for p in self.paths()),
+                         "a routing read error must not PUT or DELETE KV")
+        self.assertEqual(self.state()["subjson"], kept)
 
     def test_panel_change_rewrites_no_subscriptions(self):
         self.assertEqual(self.run_main([])[0], 0)

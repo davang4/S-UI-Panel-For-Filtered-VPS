@@ -33,7 +33,7 @@ CFD_VERSION_REQ="${CFD_VERSION:-}"
 # release: PATCH for fixes, MINOR for new features, MAJOR for breaking
 # changes. Shown by the menu banner, `show`, `status`, `help`, the
 # SAVE block, and the `version` command.
-FILTERSUI_VERSION="1.6.1"
+FILTERSUI_VERSION="1.6.2"
 # filtersui-upgrade-contract: v1
 # Self-update source is fixed in code, never operator input. This repo
 # has no dependable tags/releases yet, so main is the practical published

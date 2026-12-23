@@ -22,7 +22,8 @@ bash -n install.sh            # installer syntax
 What is covered:
 
 - `test_sync.py` — panel routing merged from all three panel sources
-  (`subJsonExt`, `subJson`, `config`) with no Iran gate; single-value
+  (`subJsonExt`, `subJson`, core `config`, including the s-ui 1.7.0
+  routing tables) with no Iran gate; single-value
   priority; secrets masked in journal lines (no full UUID, no tunnel
   hostname); a failed KV write names the client by name; Cloudflare
   calls retried with backoff, 403/404 not retried; a client name with

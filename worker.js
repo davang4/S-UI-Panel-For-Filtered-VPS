@@ -33,7 +33,9 @@
 // the panel hostname, the client set, or the panel routing changes. This
 // worker never sees the VPS IP. Panel routing lives in KV panel:subjson:
 // sync.py reads every routing setting in the panel (`subJsonExt`, the
-// `subJson` template, the core `config` route/dns) and the worker merges
+// `subJson` template, and the core config — `config` route/dns before
+// s-ui 1.7.0, base config plus routing tables from 1.7.0) and the
+// worker merges
 // them into the sing-box profile, translating s-ui's "proxy" outbound tag
 // to the client's real outbound tag. Panel rules naming an outbound the
 // profile does not have are dropped, so a bad panel rule can never break
@@ -365,8 +367,8 @@ function builtInRules() {
 }
 
 // Merge the panel's routing (KV key panel:subjson, written by sync.py
-// from s-ui setting `subJsonExt`, falling back to the core `config`
-// route/dns) into the profile s-ui itself would have built. The built-in
+// from s-ui's panel routing sources) into the profile s-ui itself
+// would have built. The built-in
 // Iran bypass comes FIRST: a panel template can route the Iran lists to
 // the proxy (seen in practice), which would silently undo the bypass,
 // so panel rules only apply to traffic the bypass does not match. When

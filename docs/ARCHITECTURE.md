@@ -92,7 +92,13 @@ The bot token is mode-600 locally and a `secret_text` Worker binding.
   README: Multiple servers);
 - the panel's client-side routing, from **all three places** s-ui
   keeps it: `subJsonExt` (the subscription JSON extension), the
-  `subJson` template, and the core `config` route/dns. Single-value
+  `subJson` template, and the core config — before s-ui 1.7.0 its
+  route/dns in `settings.config`; from 1.7.0 the base config's
+  remaining dns/route fields plus the `route_rules`, `dns_rules` and
+  `dns_servers` tables (ordered by `position,id` / `id`, panel
+  id/name/stamp metadata stripped, table lists replacing any stale
+  base-config lists, and a partial/unreadable table set treated as a
+  DB read error so the previous KV value is kept). Single-value
   keys (dns, `final`, `default_domain_resolver`) come from the
   highest-priority source that sets them; `rules` and `rule_set` are
   combined from all three → KV `panel:subjson`. The worker keeps its
@@ -219,10 +225,10 @@ first (`backup_before_change`, last 5 kept), so they are reversible.
 ### Version and banner
 
 `filtersui` has its own version: `FILTERSUI_VERSION` at the top of
-install.sh (semver, currently 1.6.1; PATCH for fixes, MINOR for new
+install.sh (semver, currently 1.6.2; PATCH for fixes, MINOR for new
 features, MAJOR for breaking changes). `sudo filtersui version`
 prints it together with the s-ui and cloudflared versions, and the
-compact banner (`◈ filtersui v1.6.1`) is the last line of `show`,
+compact banner (`◈ filtersui v1.6.2`) is the last line of `show`,
 `status` and the SAVE block. The full banner (`print_banner`) is a
 funnel drawn with lines over a box whose width is computed from the
 version, so it stays aligned when the version grows.

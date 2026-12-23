@@ -3,6 +3,23 @@
 All notable changes to this project, in reverse chronological order.
 Dates are in Asia/Tehran time.
 
+## 2026-12-23
+
+- **s-ui 1.7.0 routing-table compatibility (filtersui 1.6.2).** s-ui
+  1.7.0 moved `route.rules`, `dns.servers` and `dns.rules` out of the
+  stored base config into `route_rules`, `dns_servers` and `dns_rules`
+  tables; sync now reads those tables (rules by `position,id`, DNS
+  servers by `id`, panel id/name/stamp metadata stripped) together
+  with the base config's remaining dns/route fields, while installs
+  without the tables keep the pre-1.7.0 behaviour for every valid config. The existing
+  source priority and merge are unchanged, table lists replace stale
+  base-config lists even when empty, and a partial or unreadable table
+  set is a DB read error, so the previous `panel:subjson` KV value is
+  kept instead of being cleared. Worker leak guards and the Iran
+  bypass order are unchanged. Fixture-tested against the real 1.7.0
+  schema; no live s-ui 1.7.0 server proof yet, and no server was
+  changed by this release preparation.
+
 ## 2026-12-14
 
 - **Quick-tunnel propagation wait (filtersui 1.6.1).** A live 1.6.0 test

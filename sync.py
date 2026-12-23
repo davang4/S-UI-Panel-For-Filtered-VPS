@@ -11,7 +11,9 @@ so the optional external monitor never reads subscription values.
 
 Panel routing also syncs: the panel's client-side routing is read from
 the same DB — from all three places s-ui keeps it (`subJsonExt`, the
-`subJson` template, the core `config` route/dns) — and PUT to KV key
+`subJson` template, and the core config: `settings.config` route/dns
+before s-ui 1.7.0, or that base config plus its `route_rules`,
+`dns_rules` and `dns_servers` tables from 1.7.0) — and PUT to KV key
 panel:subjson. The worker merges it into the sing-box profile it
 builds, so a routing change made in the panel reaches clients within
 ~60s + one subscription update, with no manual step. When no source
@@ -343,6 +345,127 @@ def _panel_source(raw, keys):
     return {k: obj[k] for k in keys if k in obj}
 
 
+class _RoutingReadError(Exception):
+    """The 1.7.0 routing tables exist but cannot be read faithfully."""
+
+
+# s-ui 1.7.0 panel metadata. The stored rule/server JSON is the sing-box
+# object itself; id/name/position live in columns and stamp only in API
+# responses. None of these may reach a client profile (sing-box refuses
+# unknown rule keys), and an explicitly disabled object — should a
+# future/other build carry such a flag — must not be published.
+_ROUTING_METADATA = ("id", "name", "position", "stamp", "enable", "enabled")
+
+
+def _routing_disabled(obj):
+    return any(obj.get(k) is False or obj.get(k) == 0
+               or (isinstance(obj.get(k), str)
+                   and obj[k].strip().lower() in ("0", "false", "no", "off"))
+               for k in ("enable", "enabled"))
+
+
+def _clean_routing_object(obj):
+    cleaned = {}
+    for k, v in obj.items():
+        if k in _ROUTING_METADATA:
+            continue
+        if k == "rules" and isinstance(v, list):
+            v = [_clean_routing_object(item) if isinstance(item, dict)
+                 else item for item in v]
+        cleaned[k] = v
+    return cleaned
+
+
+def _table_columns(con, table):
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _read_rule_table(con, table):
+    columns = _table_columns(con, table)
+    required = {"id", "name", "position", "rule"}
+    if not required.issubset(columns):
+        raise _RoutingReadError(
+            f"{table} has unexpected columns {sorted(columns)}")
+    enable_col = next((c for c in ("enable", "enabled") if c in columns), None)
+    select = "id, position, rule" + (f", {enable_col}" if enable_col else "")
+    rules = []
+    for row in con.execute(
+            f"SELECT {select} FROM {table} ORDER BY position, id"):
+        if enable_col and not row[3]:
+            continue
+        rule = _db_json(row[2])
+        if not isinstance(rule, dict):
+            raise _RoutingReadError(f"{table} row {row[0]} is not a JSON object")
+        if _routing_disabled(rule):
+            continue
+        rules.append(_clean_routing_object(rule))
+    return rules
+
+
+def _read_dns_servers(con):
+    columns = _table_columns(con, "dns_servers")
+    required = {"id", "type", "tag", "options"}
+    if not required.issubset(columns):
+        raise _RoutingReadError(
+            f"dns_servers has unexpected columns {sorted(columns)}")
+    enable_col = next((c for c in ("enable", "enabled") if c in columns), None)
+    select = "id, type, tag, options" + (f", {enable_col}" if enable_col else "")
+    servers = []
+    seen_tags = set()
+    for row in con.execute(f"SELECT {select} FROM dns_servers ORDER BY id"):
+        if enable_col and not row[4]:
+            continue
+        server_type, tag = _db_text(row[1]), _db_text(row[2])
+        if not server_type or not tag:
+            raise _RoutingReadError(
+                f"dns_servers row {row[0]} has no type/tag")
+        if tag in seen_tags:
+            raise _RoutingReadError(f"dns_servers tag {tag!r} is duplicated")
+        raw_options = row[3]
+        if raw_options is None or _db_text(raw_options) in ("", "null"):
+            options = {}
+        else:
+            options = _db_json(raw_options)
+        if not isinstance(options, dict):
+            raise _RoutingReadError(
+                f"dns_servers row {row[0]} options are not a JSON object")
+        if _routing_disabled(options):
+            continue
+        # Columns win over anything stale inside options, exactly as
+        # s-ui's DnsServer.MarshalJSON rebuilds the sing-box object.
+        server = _clean_routing_object(options)
+        server["type"] = server_type
+        server["tag"] = tag
+        seen_tags.add(tag)
+        servers.append(server)
+    return servers
+
+
+def _read_routing_tables(con):
+    """s-ui >= 1.7.0 routing lists, or None on an older install.
+
+    1.7.0 moved route.rules, dns.servers and dns.rules out of
+    settings.config into route_rules / dns_servers / dns_rules. The
+    rest of dns (final, strategy, ...) and route (final, rule_set,
+    default_domain_resolver, ...) stayed in the base config. All
+    three tables are created together; a partial set is a read error,
+    never "no routing", so a healthy KV value is not cleared.
+    """
+    present = {row[0] for row in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('route_rules','dns_rules','dns_servers')")}
+    if not present:
+        return None
+    if present != {"route_rules", "dns_rules", "dns_servers"}:
+        raise _RoutingReadError(
+            f"partial s-ui 1.7 routing tables: {sorted(present)}")
+    return {
+        "route_rules": _read_rule_table(con, "route_rules"),
+        "dns_rules": _read_rule_table(con, "dns_rules"),
+        "dns_servers": _read_dns_servers(con),
+    }
+
+
 def _read_panel_routes():
     """Read the panel's client-side routing for the worker's sing-box JSON.
 
@@ -353,7 +476,13 @@ def _read_panel_routes():
          default_domain_resolver, final);
       2. `subJson` — the subscription JSON template, when the panel
          stores routing there instead;
-      3. `config` — the core sing-box config's route/dns.
+      3. the core config — before s-ui 1.7.0 the `config` setting's
+         route/dns; from 1.7.0 that base config (route.final,
+         route.rule_set, route.default_domain_resolver, dns.final,
+         dns.strategy, ...) plus the route_rules / dns_rules /
+         dns_servers tables that replaced route.rules, dns.rules and
+         dns.servers. Table lists replace any stale lists left in the
+         base config, exactly as s-ui builds the core config.
     Single-value keys (dns, final, default_domain_resolver) come from
     the highest-priority source that sets them; `rules` and `rule_set`
     are concatenated from all sources, so a rule set in any place
@@ -366,11 +495,14 @@ def _read_panel_routes():
     """
     try:
         con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-        rows = dict(con.execute(
-            "SELECT key, value FROM settings "
-            "WHERE key IN ('subJsonExt','subJson','config')"
-        ).fetchall())
-        con.close()
+        try:
+            rows = dict(con.execute(
+                "SELECT key, value FROM settings "
+                "WHERE key IN ('subJsonExt','subJson','config')"
+            ).fetchall())
+            tables = _read_routing_tables(con)
+        finally:
+            con.close()
     except Exception as e:
         return None, None, f"cannot read panel routing settings: {e}"
     single_keys = ("dns", "default_domain_resolver", "final")
@@ -378,17 +510,37 @@ def _read_panel_routes():
     tpl = _panel_source(rows.get("subJson"), single_keys + ("rules", "rule_set"))
     cfg = {}
     cfg_obj = _db_json(rows.get("config"))
-    if cfg_obj is not None:
-        if isinstance(cfg_obj, dict):
-            route = cfg_obj.get("route") or {}
-            if isinstance(route, dict):
-                for k in ("rules", "rule_set", "default_domain_resolver"):
-                    if route.get(k):
-                        cfg[k] = route[k]
-            if cfg_obj.get("dns"):
-                cfg["dns"] = cfg_obj["dns"]
+    route = {}
+    dns = {}
+    if isinstance(cfg_obj, dict):
+        if isinstance(cfg_obj.get("route"), dict):
+            route = dict(cfg_obj["route"])
+        if isinstance(cfg_obj.get("dns"), dict):
+            dns = dict(cfg_obj["dns"])
+    if tables is not None:
+        # The tables are authoritative for the three moved lists, even
+        # when empty: s-ui deletes the base-config key for an empty
+        # list rather than falling back to a stale one.
+        if tables["route_rules"]:
+            route["rules"] = tables["route_rules"]
+        else:
+            route.pop("rules", None)
+        if tables["dns_servers"]:
+            dns["servers"] = tables["dns_servers"]
+        else:
+            dns.pop("servers", None)
+        if tables["dns_rules"]:
+            dns["rules"] = tables["dns_rules"]
+        else:
+            dns.pop("rules", None)
+    for k in ("rules", "rule_set", "default_domain_resolver"):
+        if route.get(k):
+            cfg[k] = route[k]
+    if dns:
+        cfg["dns"] = dns
+    cfg_label = "config/routing-tables" if tables is not None else "config"
     sources = [name for name, src in
-               (("subJsonExt", ext), ("subJson", tpl), ("config", cfg)) if src]
+               (("subJsonExt", ext), ("subJson", tpl), (cfg_label, cfg)) if src]
     if not sources:
         return None, None, None
     out = {}

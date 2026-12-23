@@ -116,7 +116,7 @@ export کن.
 منو دوباره برمی‌گردد تا ۰ را بزنی. عدد به‌عنوان دستور مستقیم هم کار
 می‌کند (`sudo filtersui 3` یعنی `status`)، و دستورهای مستقیم هم سر
 جاشان هستند. منو انگلیسی است و خودِ filtersui نسخه دارد
-(`FILTERSUI_VERSION`، الان ۱.۶.۱) — `sudo filtersui version` نسخه آن
+(`FILTERSUI_VERSION`، الان ۱.۶.۲) — `sudo filtersui version` نسخه آن
 را با نسخه‌های s-ui و cloudflared با هم نشان می‌دهد:
 
 ```bash
@@ -385,7 +385,9 @@ deployed yet" — دوباره `deploy-worker` را بزن و خط "worker URL" 
 هر قانون routing که در پنل بگذاری به کلاینت‌ها می‌رسد: سینک هر سه
 جایی را که s-ui تنظیمات routing را نگه می‌دارد می‌خواند — Subscription
 JSON Extension (`subJsonExt`، رابط پیشرفته / صفحه Rules)، قالب JSON
-سابکریپشن (`subJson`)، و route/dns کانفیگ اصلی (`config`) — آن‌ها را
+سابکریپشن (`subJson`)، و کانفیگ اصلی — قبل از s-ui 1.7.0 بخش
+route/dns در `config` و از 1.7.0 همان کانفیگ پایه به‌همراه جدول‌های
+`route_rules` و `dns_rules` و `dns_servers` — آن‌ها را
 با هم ترکیب می‌کند و به‌صورت `panel:subjson` به ورکر می‌فرستد.
 تنظیمات تک‌مقداری (DNS، `final`، `default_domain_resolver`) از
 بالاترین منبعی که آن را تنظیم کرده باشد می‌آیند؛ `rules` و `rule_set`
