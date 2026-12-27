@@ -945,8 +945,19 @@ export default {
         ? "sub:" + id.toLowerCase()
         : "sub:" + id;
       const value = await env.SUB_KV.get(key);
+      // Usage/expiry metadata synced from s-ui (meta:<id>); served as the
+      // standard Subscription-Userinfo header apps and status pages read.
+      let userinfo = null;
+      try {
+        const rawMeta = await env.SUB_KV.get("meta:" + key.slice(4));
+        const meta = rawMeta ? JSON.parse(rawMeta) : null;
+        if (meta) userinfo =
+          `upload=${meta.upload|0}; download=${meta.download|0}; ` +
+          `total=${meta.total|0}; expire=${meta.expire|0}`;
+      } catch { userinfo = null; }
       if (!value) {
-        return new Response("not found\n", { status: 404 });
+        return new Response("not found\n", { status: 404,
+          headers: userinfo ? { "subscription-userinfo": userinfo } : {} });
       }
       const ua = (request.headers.get("user-agent") || "").toLowerCase();
       if (ua.includes("sing-box") || ua.includes("sfa")) {
@@ -966,6 +977,7 @@ export default {
             headers: {
               "content-type": "application/json; charset=utf-8",
               "cache-control": "no-store",
+              ...(userinfo ? { "subscription-userinfo": userinfo } : {}),
             },
           });
         }
@@ -975,6 +987,7 @@ export default {
         headers: {
           "content-type": "text/plain; charset=utf-8",
           "cache-control": "no-store",
+          ...(userinfo ? { "subscription-userinfo": userinfo } : {}),
         },
       });
     }

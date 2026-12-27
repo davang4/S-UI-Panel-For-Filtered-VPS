@@ -3,6 +3,17 @@
 All notable changes to this project, in reverse chronological order.
 Dates are in Asia/Tehran time.
 
+## 2026-12-27
+
+- **Subscription usage/expiry header (filtersui 1.6.3).** sync now also
+  publishes each enabled client's upload/download/volume/expiry from s-ui
+  to KV (`meta:<id>`), and the Worker serves it as the standard
+  `Subscription-Userinfo` header on both the base64 and sing-box JSON
+  subscription (and on the 404 of an expired/exhausted client, whose
+  subscription itself stays withheld). Apps and per-user status pages
+  therefore show real remaining volume/time instead of "unlimited".
+  Existing subscription addresses are unchanged.
+
 ## 2026-12-23
 
 - **s-ui 1.7.0 routing-table compatibility (filtersui 1.6.2).** s-ui

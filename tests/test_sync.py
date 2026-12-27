@@ -279,7 +279,9 @@ class BlobDbTests(unittest.TestCase):
         con.commit()
         con.close()
         self.assertEqual(sync.read_clients(),
-                         [{"name": "client-one", "uuid": UUID1}])
+                         [{"name": "client-one", "uuid": UUID1,
+                           "active": True, "up": 0, "down": 0,
+                           "volume": 0, "expiry": 0}])
         routes, source = sync.read_panel_routes()
         self.assertEqual(source, "subJsonExt+subJson+config")
         self.assertEqual(routes["final"], "proxy")
@@ -702,7 +704,10 @@ class RunStateTests(unittest.TestCase):
             json.dump(state, f)
         self.requests.clear()
         self.assertEqual(self.run_main([])[0], 0)
-        self.assertEqual(self.requests, [])
+        # Existing subscription keys are not rewritten; only the new
+        # meta:* usage keys (absent from pre-1.6.3 state) are published.
+        self.assertTrue(all("values/meta" in r[1] for r in self.requests),
+                        self.requests)
         self.assertTrue(self.state()["sub_digests"])
 
     def test_rotated_vpn_log_keeps_the_confirmed_host_and_writes_nothing(self):

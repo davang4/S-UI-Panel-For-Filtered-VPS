@@ -317,10 +317,9 @@ def read_clients():
             if not row["enable"]:
                 continue
             expiry, volume = _number(row["expiry"]), _number(row["volume"])
-            if 0 < expiry <= now:
-                continue
-            if volume > 0 and (_number(row["up"]) + _number(row["down"])) >= volume:
-                continue
+            up, down = _number(row["up"]), _number(row["down"])
+            active = not (0 < expiry <= now) and not (
+                volume > 0 and (up + down) >= volume)
             cfg = _db_json(row["config"]) or {}
             vless = cfg.get("vless") if isinstance(cfg, dict) else None
             uuid = vless.get("uuid") if isinstance(vless, dict) else None
@@ -328,7 +327,9 @@ def read_clients():
             if not (isinstance(name, str) and name
                     and isinstance(uuid, str) and uuid):
                 continue
-            clients.append({"name": name, "uuid": uuid.lower()})
+            clients.append({"name": name, "uuid": uuid.lower(),
+                            "active": active, "up": int(up), "down": int(down),
+                            "volume": int(volume), "expiry": int(expiry)})
         except Exception:
             continue  # one corrupt client must not block the others
     return sorted(clients, key=lambda c: c["uuid"])
@@ -690,6 +691,10 @@ def sub_key_path(ns, key):
     return f"{ns}/values/sub:{urllib.parse.quote(key, safe='')}"
 
 
+def kv_key_path(ns, full_key):
+    return f"{ns}/values/{urllib.parse.quote(full_key, safe='')}"
+
+
 def _mask(value, keep=8):
     # Shorten a credential for log output: first `keep` chars + "…".
     # The sync timer's stdout goes to the systemd journal, a persistent
@@ -888,7 +893,19 @@ def _run(args):
     server_code = server_id[:8] if server_id else ""
     payload = {}
     name_keys = {}
+    meta_values = {}
     for c in clients:
+        # Usage/expiry metadata for Subscription-Userinfo, published for
+        # every enabled client (also expired/exhausted, whose sub key is
+        # withheld) so status pages and apps show real limits.
+        meta = json.dumps({"upload": c.get("up", 0), "download": c.get("down", 0),
+                           "total": c.get("volume", 0),
+                           "expire": c.get("expiry", 0)}, sort_keys=True)
+        meta_values["meta:" + c["uuid"]] = meta
+        if "/" not in c["name"]:
+            meta_values["meta:" + c["name"]] = meta
+        if not c.get("active", True):
+            continue
         link = build_link(c, hostname, ws_path)
         b64 = base64.b64encode(link.encode()).decode()
         payload[c["uuid"]] = b64
@@ -903,7 +920,7 @@ def _run(args):
 
     digest = hashlib.sha256(
         json.dumps({"h": hostname, "ph": panel_host, "p": payload,
-                    "n": name_keys, "r": routes_json, "s": server_id,
+                    "n": name_keys, "m": meta_values, "r": routes_json, "s": server_id,
                     "c": server_code, "pe": panel_enabled},
                    sort_keys=True).encode()
     ).hexdigest()
@@ -1086,6 +1103,13 @@ def _run(args):
             if put(sub_key_path(ns, key), value,
                    f"KV PUT failed for {describe(key)}"):
                 sub_digests[key] = key_digest
+        for key, value in meta_values.items():
+            key_digest = hashlib.sha256(value.encode()).hexdigest()
+            if not args.force and sub_digests.get(key) == key_digest:
+                continue
+            if put(kv_key_path(ns, key), value,
+                   f"KV PUT failed for {describe(key)}"):
+                sub_digests[key] = key_digest
         tracked = {"uuids": set(payload), "names": set(name_keys)}
         stale = {}
         for field in ("uuids", "names"):
@@ -1097,6 +1121,10 @@ def _run(args):
             if delete(sub_key_path(ns, key),
                       f"KV DELETE failed for {describe(key)}"):
                 sub_digests.pop(key, None)
+                # Its usage metadata goes with it.
+                if delete(kv_key_path(ns, "meta:" + key),
+                          f"KV DELETE failed for {describe('meta:' + key)}"):
+                    sub_digests.pop("meta:" + key, None)
             else:
                 # Still in KV as far as anyone knows: stay tracked (and
                 # keep the digest) so the delete is retried, not lost.
@@ -1106,7 +1134,10 @@ def _run(args):
         state["uuids"] = sorted(tracked["uuids"])
         state["names"] = sorted(tracked["names"])
         for key in list(sub_digests):
-            if key not in sub_values and key not in retained:
+            if (key not in sub_values and key not in meta_values
+                    and key not in retained
+                    and not (key.startswith("meta:")
+                             and key[5:] in retained)):
                 del sub_digests[key]
 
     if not errors and clients_known:

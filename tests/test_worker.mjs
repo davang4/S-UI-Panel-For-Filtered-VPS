@@ -265,7 +265,11 @@ const sub = await worker.fetch(
 assert.equal(await sub.text(), b64);
 
 // --- subscription guards ---
-const subEnv = { SUB_KV: kv({ "sub:client-one": b64 }) };
+const subEnv = { SUB_KV: kv({ "sub:client-one": b64,
+  "meta:client-one": JSON.stringify({upload:10,download:20,total:1000,expire:1893456000}) }) };
+assert.equal((await worker.fetch(new Request("https://w/sub/client-one"), subEnv, {}))
+  .headers.get("subscription-userinfo"),
+  "upload=10; download=20; total=1000; expire=1893456000");
 assert.equal((await worker.fetch(new Request("https://w/sub/%E0%A4%A"), subEnv, {})).status,
   404, "malformed percent-escapes are 404, not a crash");
 assert.equal((await worker.fetch(
