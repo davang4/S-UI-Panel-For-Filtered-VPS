@@ -5,6 +5,11 @@ Dates are in Asia/Tehran time.
 
 ## 2026-12-28
 
+- **filtersui 1.6.5.** 1.6.4 shipped without defining
+  `META_WRITE_INTERVAL`, so sync crashed on every run after updating
+  (tunnels/panel unaffected; KV stopped updating). Define the
+  constant. Update immediately if you installed 1.6.4.
+
 - **KV write cap fix (filtersui 1.6.4).** 1.6.3 wrote one KV key per
   client on every traffic change, exhausting the free-tier daily write
   cap (1,000/day) within hours. Usage/expiry for all clients now share

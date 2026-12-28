@@ -61,6 +61,7 @@ LOCKFILE = os.path.join(DIR, "sync.lock")
 CF_API = "https://api.cloudflare.com/client/v4"
 LOG_TAIL_BYTES = 256 * 1024
 LOCK_TIMEOUT_SECONDS = 30
+META_WRITE_INTERVAL = 600  # seconds between meta:all KV writes
 CF_TIMEOUT_SECONDS = 15
 # Honour a server Retry-After, but never let one KV call stall a sync
 # (and the watchdog waiting on it) for minutes.
