@@ -945,12 +945,16 @@ export default {
         ? "sub:" + id.toLowerCase()
         : "sub:" + id;
       const value = await env.SUB_KV.get(key);
-      // Usage/expiry metadata synced from s-ui (meta:<id>); served as the
+      // Usage/expiry metadata synced from s-ui (meta:all); served as the
       // standard Subscription-Userinfo header apps and status pages read.
       let userinfo = null;
       try {
-        const rawMeta = await env.SUB_KV.get("meta:" + key.slice(4));
-        const meta = rawMeta ? JSON.parse(rawMeta) : null;
+        const rawAll = await env.SUB_KV.get("meta:all");
+        let meta = rawAll ? (JSON.parse(rawAll) || {})[key.slice(4)] : null;
+        if (!meta) {  // pre-1.6.4 per-client key
+          const rawMeta = await env.SUB_KV.get("meta:" + key.slice(4));
+          meta = rawMeta ? JSON.parse(rawMeta) : null;
+        }
         if (meta) userinfo =
           `upload=${meta.upload|0}; download=${meta.download|0}; ` +
           `total=${meta.total|0}; expire=${meta.expire|0}`;

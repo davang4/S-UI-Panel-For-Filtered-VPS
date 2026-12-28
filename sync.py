@@ -754,6 +754,11 @@ def _load_prev():
         state["panel_host_absent"] = raw["panel_host_absent"]
     if "last_run" in raw:
         state["last_run"] = max(0, _number(raw["last_run"]))
+    for key in ("meta_digest", "meta_limits_digest"):
+        if isinstance(raw.get(key), str):
+            state[key] = raw[key]
+    if "meta_written_at" in raw:
+        state["meta_written_at"] = max(0, _number(raw["meta_written_at"]))
     for key in ("vpn_host_at", "panel_host_at"):
         if key in raw:
             state[key] = _evidence_at(raw[key])
@@ -893,17 +898,29 @@ def _run(args):
     server_code = server_id[:8] if server_id else ""
     payload = {}
     name_keys = {}
-    meta_values = {}
+    # Usage/expiry metadata for Subscription-Userinfo, published for
+    # every enabled client (also expired/exhausted, whose sub key is
+    # withheld) so status pages and apps show real limits. All clients
+    # share ONE KV key (meta:all): per-client keys rewritten on every
+    # traffic change exhaust the free-tier daily write cap (1,000/day)
+    # within hours. The single key is rewritten at most every
+    # META_WRITE_INTERVAL seconds, or immediately when a limit
+    # (total/expire/client set) changes.
+    meta_map = {}
+    meta_limits = {}
     for c in clients:
-        # Usage/expiry metadata for Subscription-Userinfo, published for
-        # every enabled client (also expired/exhausted, whose sub key is
-        # withheld) so status pages and apps show real limits.
-        meta = json.dumps({"upload": c.get("up", 0), "download": c.get("down", 0),
-                           "total": c.get("volume", 0),
-                           "expire": c.get("expiry", 0)}, sort_keys=True)
-        meta_values["meta:" + c["uuid"]] = meta
+        meta = {"upload": c.get("up", 0), "download": c.get("down", 0),
+                "total": c.get("volume", 0), "expire": c.get("expiry", 0)}
+        meta_map[c["uuid"]] = meta
+        meta_limits[c["uuid"]] = [meta["total"], meta["expire"]]
         if "/" not in c["name"]:
-            meta_values["meta:" + c["name"]] = meta
+            meta_map[c["name"]] = meta
+            meta_limits[c["name"]] = [meta["total"], meta["expire"]]
+    meta_json = json.dumps(meta_map, sort_keys=True)
+    meta_digest = hashlib.sha256(meta_json.encode()).hexdigest()
+    meta_limits_digest = hashlib.sha256(
+        json.dumps(meta_limits, sort_keys=True).encode()).hexdigest()
+    for c in clients:
         if not c.get("active", True):
             continue
         link = build_link(c, hostname, ws_path)
@@ -920,7 +937,7 @@ def _run(args):
 
     digest = hashlib.sha256(
         json.dumps({"h": hostname, "ph": panel_host, "p": payload,
-                    "n": name_keys, "m": meta_values, "r": routes_json, "s": server_id,
+                    "n": name_keys, "r": routes_json, "s": server_id,
                     "c": server_code, "pe": panel_enabled},
                    sort_keys=True).encode()
     ).hexdigest()
@@ -1103,13 +1120,18 @@ def _run(args):
             if put(sub_key_path(ns, key), value,
                    f"KV PUT failed for {describe(key)}"):
                 sub_digests[key] = key_digest
-        for key, value in meta_values.items():
-            key_digest = hashlib.sha256(value.encode()).hexdigest()
-            if not args.force and sub_digests.get(key) == key_digest:
-                continue
-            if put(kv_key_path(ns, key), value,
-                   f"KV PUT failed for {describe(key)}"):
-                sub_digests[key] = key_digest
+        now = int(time.time())
+        meta_due = (args.force
+                    or prev.get("meta_digest") != meta_digest and (
+                        prev.get("meta_limits_digest") != meta_limits_digest
+                        or now - int(prev.get("meta_written_at") or 0)
+                        >= META_WRITE_INTERVAL))
+        if meta_due:
+            if put(kv_key_path(ns, "meta:all"), meta_json,
+                   "KV PUT failed for meta:all"):
+                state["meta_digest"] = meta_digest
+                state["meta_limits_digest"] = meta_limits_digest
+                state["meta_written_at"] = now
         tracked = {"uuids": set(payload), "names": set(name_keys)}
         stale = {}
         for field in ("uuids", "names"):
@@ -1121,10 +1143,6 @@ def _run(args):
             if delete(sub_key_path(ns, key),
                       f"KV DELETE failed for {describe(key)}"):
                 sub_digests.pop(key, None)
-                # Its usage metadata goes with it.
-                if delete(kv_key_path(ns, "meta:" + key),
-                          f"KV DELETE failed for {describe('meta:' + key)}"):
-                    sub_digests.pop("meta:" + key, None)
             else:
                 # Still in KV as far as anyone knows: stay tracked (and
                 # keep the digest) so the delete is retried, not lost.
@@ -1134,10 +1152,7 @@ def _run(args):
         state["uuids"] = sorted(tracked["uuids"])
         state["names"] = sorted(tracked["names"])
         for key in list(sub_digests):
-            if (key not in sub_values and key not in meta_values
-                    and key not in retained
-                    and not (key.startswith("meta:")
-                             and key[5:] in retained)):
+            if key not in sub_values and key not in retained:
                 del sub_digests[key]
 
     if not errors and clients_known:

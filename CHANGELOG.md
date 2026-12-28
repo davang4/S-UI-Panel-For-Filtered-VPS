@@ -3,6 +3,18 @@
 All notable changes to this project, in reverse chronological order.
 Dates are in Asia/Tehran time.
 
+## 2026-12-28
+
+- **KV write cap fix (filtersui 1.6.4).** 1.6.3 wrote one KV key per
+  client on every traffic change, exhausting the free-tier daily write
+  cap (1,000/day) within hours. Usage/expiry for all clients now share
+  one key (`meta:all`), rewritten at most every 10 minutes, or
+  immediately when a limit (volume/expiry/client set) changes: at most
+  ~144 writes/day regardless of user count. The Worker reads
+  `meta:all` (falling back to the old per-client key). Subscription
+  addresses and configs are unchanged; the usage number on status
+  pages can lag up to 10 minutes.
+
 ## 2026-12-27
 
 - **Subscription usage/expiry header (filtersui 1.6.3).** sync now also
