@@ -5,6 +5,17 @@ Dates are in Asia/Tehran time.
 
 ## 2026-12-28
 
+- **Happ Xray JSON subscription (filtersui 1.6.6).** Happ received the
+  plain base64 link, which carries no DNS settings, so it resolved
+  names with the phone's local resolver; poisoned answers (10.10.34.x
+  in Iran) were dialled through the tunnel and timed out -- connected
+  but nothing loads, seen on iOS. The Worker now detects Happ's
+  user-agent and serves an Xray JSON profile instead: remote DoH
+  through the proxy (local resolver only for Iranian domains),
+  sniffing with destination override, IPIfNonMatch routing and Iran
+  direct rules. Subscription addresses are unchanged; Happ picks the
+  new format up on its next subscription update.
+
 - **filtersui 1.6.5.** 1.6.4 shipped without defining
   `META_WRITE_INTERVAL`, so sync crashed on every run after updating
   (tunnels/panel unaffected; KV stopped updating). Define the

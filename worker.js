@@ -899,6 +899,65 @@ function isSameOrigin(value, url) {
   try { return new URL(value).origin === url.origin; } catch { return false; }
 }
 
+// Build an Xray JSON profile for Happ (UA contains "happ"). The plain
+// base64 link carries no DNS settings, so Happ resolved names with the
+// phone's local resolver; in Iran that returns poisoned answers
+// (10.10.34.x) which then dial out through the tunnel and time out --
+// the app shows "connected" but nothing loads. Xray JSON carries a
+// remote DoH resolver reached through the proxy, sniffing with
+// destination override, and IPIfNonMatch routing, so names are
+// resolved cleanly and never depend on the local resolver.
+function xrayProfile(b64) {
+  try {
+    const link = atob(b64.trim()).trim();
+    const u = new URL(link);
+    if (u.protocol !== "vless:") return null;
+    const uuid = decodeURIComponent(u.username);
+    const host = u.hostname;
+    const path = u.searchParams.get("path") || "/";
+    const sni = u.searchParams.get("sni") || host;
+    const remarks = decodeURIComponent(u.hash ? u.hash.slice(1) : "proxy") || "proxy";
+    return [{
+      remarks,
+      log: { loglevel: "warning" },
+      dns: {
+        servers: [
+          { address: "https://cloudflare-dns.com/dns-query", skipFallback: false },
+          { address: "localhost", domains: ["geosite:category-ir"], skipFallback: true },
+        ],
+        queryStrategy: "UseIPv4",
+      },
+      inbounds: [{
+        tag: "socks", port: 10808, listen: "127.0.0.1", protocol: "socks",
+        settings: { udp: true },
+        sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: false },
+      }],
+      outbounds: [
+        {
+          tag: "proxy", protocol: "vless",
+          settings: { vnext: [{ address: host, port: 443,
+            users: [{ id: uuid, encryption: "none" }] }] },
+          streamSettings: {
+            network: "ws", security: "tls",
+            tlsSettings: { serverName: sni, fingerprint: "chrome" },
+            wsSettings: { path, headers: { Host: host } },
+          },
+        },
+        { tag: "direct", protocol: "freedom" },
+        { tag: "block", protocol: "blackhole" },
+      ],
+      routing: {
+        domainStrategy: "IPIfNonMatch",
+        rules: [
+          { type: "field", domain: ["geosite:category-ir"], outboundTag: "direct" },
+          { type: "field", ip: ["geoip:ir", "geoip:private"], outboundTag: "direct" },
+          { type: "field", network: "tcp,udp", outboundTag: "proxy" },
+        ],
+      },
+    }];
+  } catch { return null; }
+}
+
 const methodNotAllowed = () => new Response("method not allowed\n", {
   status: 405, headers: { allow: "GET, HEAD" },
 });
@@ -964,6 +1023,18 @@ export default {
           headers: userinfo ? { "subscription-userinfo": userinfo } : {} });
       }
       const ua = (request.headers.get("user-agent") || "").toLowerCase();
+      if (ua.includes("happ")) {
+        const profile = xrayProfile(value);
+        if (profile) {
+          return new Response(JSON.stringify(profile), {
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              ...(userinfo ? { "subscription-userinfo": userinfo } : {}),
+            },
+          });
+        }
+      }
       if (ua.includes("sing-box") || ua.includes("sfa")) {
         // Panel routing (KV panel:subjson, synced from s-ui by sync.py
         // every 60s) merges into the profile; without it the built-in
