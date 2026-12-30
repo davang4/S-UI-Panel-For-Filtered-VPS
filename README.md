@@ -22,14 +22,16 @@ with no Iranian server, no custom domain, and no public port:
   The panel's own routing settings are synced into the client profile
   automatically.
 
-Clients: **Hiddify / v2rayNG** (base64 subscription link) and the
-**official sing-box app** (full JSON profile, served automatically when
-its user-agent is detected). Protocol: **VLESS + WebSocket + TLS** —
+Clients: **Hiddify / v2rayNG** (base64 subscription link), **Happ**
+(full Xray JSON profile with external DNS through the tunnel) and the
+**official sing-box app** (full JSON profile) — the Worker serves each
+format automatically from the app user-agent. Protocol: **VLESS + WebSocket + TLS** —
 plain WireGuard / OpenVPN / Shadowsocks do not survive DPI here, and
 XHTTP stream-up does not survive the Cloudflare tunnel (tested).
 
-> Tested on Ubuntu 22.04 (RackNerd US VPS) with s-ui 1.6.8,
-> cloudflared 2026.11.2 and sing-box 1.14 clients (Android/iOS).
+> Latest live proof: filtersui 1.6.6 on Ubuntu 22.04 with s-ui 1.7.2
+> and cloudflared 2026.12.2 (2026-12-29). The installer always checks
+> for the newest s-ui and cloudflared releases; see Supported versions.
 
 ## One-command install
 
@@ -511,11 +513,12 @@ does not use).
 ## Supported versions
 
 - **s-ui:** the installer fetches the newest GitHub release by
-  default; pin one with `SUI_VERSION=1.6.8` (the version this repo was
-  first built against).
+  default; latest live-tested is 1.7.2. Pin one with
+  `SUI_VERSION=x.y.z` if you need a specific release.
 - **cloudflared:** the newest GitHub release, accepted only with a
-  verified SHA-256 (`CFD_VERSION=x.y.z` pins it; 2026.11.2 is the
-  verified fallback tag for a fresh install).
+  verified SHA-256; latest live-tested is 2026.12.2
+  (`CFD_VERSION=x.y.z` pins it; 2026.11.2 remains the verified
+  fallback tag for a fresh install).
 - **sing-box core:** whatever the installed s-ui bundles (the Worker
   profile targets the current sing-box JSON format).
 - **Cloudflare free tier:** 100k Worker requests/day, 100k KV

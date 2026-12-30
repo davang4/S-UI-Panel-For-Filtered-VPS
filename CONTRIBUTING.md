@@ -27,8 +27,21 @@ and no secret ever committed.
   sandbox, so an undeclared external write is a bug even if it works.
   Bump `FILTERSUI_VERSION` for anything operators should receive:
   equal-version main commits are never installed.
-- Update the README (EN **and** FA), `CHANGELOG.md`, and the relevant
-  doc under `docs/` in the same PR.
+- **Documentation freshness rule (standing, no exceptions):** every
+  change — code, installer, Worker, menu, client format, or an
+  upstream s-ui / cloudflared / sing-box version that a live update
+  has proven — must update every affected text in the same change:
+  README (EN **and** FA, kept in parity), `CHANGELOG.md`, and every
+  relevant doc under `docs/` (architecture, security, troubleshooting,
+  leaks/updates). That includes the "latest live proof" and
+  "Supported versions" lines: when a newer s-ui or cloudflared is
+  proven live, those lines move to the proven versions in the same
+  change, never later. Before pushing, grep the repo for the old
+  version numbers and stale feature claims and fix or explicitly
+  justify every hit (historical CHANGELOG entries and named fallback
+  tags are the only allowed old versions). A change whose docs are
+  stale is not done and must not be pushed.
+  `tests/test_docs_freshness.py` enforces the version lines.
 - Keep the one-command install working: the installer must still run
   end-to-end from a bare `tar.gz` download with nothing but the
   Cloudflare token asked interactively.
